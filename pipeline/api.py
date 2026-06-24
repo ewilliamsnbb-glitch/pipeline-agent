@@ -1,0 +1,100 @@
+from datetime import datetime
+from pathlib import Path
+import json
+import pandas as pd
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+GOLD_DIR = Path("data/gold")
+INCIDENTS_DIR = Path("data/incidents")
+REPORTS_DIR = Path("data/reports")
+
+app = FastAPI(
+    title="Pipeline Agent API",
+    description="Serving layer for the self-healing data pipeline.",
+    version="0.1.0",
+)
+
+
+# ----- Response models -----
+
+class WeatherRow(BaseModel):
+    city: str
+    temperature_c: float
+    windspeed_kmh: float
+    weathercode: int
+    is_day: int
+    fetch_time: str
+    promoted_at: str
+
+
+class DataResponse(BaseModel):
+    last_promoted_at: str
+    source_file:      str
+    row_count:        int
+    rows:             list[WeatherRow]
+
+
+class HealthResponse(BaseModel):
+    status:                str
+    last_gold_promotion:   str | None
+    last_quality_report:   str | None
+    recent_incident_count: int
+
+
+# ----- Helper functions -----
+
+def _latest_file(directory: Path, pattern: str) -> Path | None:
+    """Return the most recently modified file matching the pattern, or None."""
+    if not directory.exists():
+        return None
+    files = sorted(directory.glob(pattern))
+    return files[-1] if files else None
+
+
+# ----- Endpoints -----
+
+@app.get("/data", response_model=DataResponse)
+def get_data():
+    """
+    Returns the latest gold-layer dataset.
+    Raises 404 if no gold data has been produced yet.
+    """
+    latest = _latest_file(GOLD_DIR, "weather_*.parquet")
+    if latest is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No gold data available. Pipeline has not produced trusted output yet.",
+        )
+
+    df = pd.read_parquet(latest)
+
+    return DataResponse(
+        last_promoted_at = df["promoted_at"].iloc[0],
+        source_file      = latest.name,
+        row_count        = len(df),
+        rows             = df.to_dict(orient="records"),
+    )
+
+
+@app.get("/health", response_model=HealthResponse)
+def get_health():
+    """
+    Returns the pipeline's current operational state.
+    """
+    latest_gold     = _latest_file(GOLD_DIR, "weather_*.parquet")
+    latest_report   = _latest_file(REPORTS_DIR, "quality_report_*.json")
+    incidents       = list(INCIDENTS_DIR.glob("incident_*.json")) if INCIDENTS_DIR.exists() else []
+
+    return HealthResponse(
+        status                = "healthy" if latest_gold else "no_data",
+        last_gold_promotion   = (
+            datetime.fromtimestamp(latest_gold.stat().st_mtime).isoformat()
+            if latest_gold else None
+        ),
+        last_quality_report   = (
+            datetime.fromtimestamp(latest_report.stat().st_mtime).isoformat()
+            if latest_report else None
+        ),
+        recent_incident_count = len(incidents),
+    )
