@@ -4,6 +4,16 @@ from datetime import datetime
 from pathlib import Path
 from dagster import asset, AssetExecutionContext
 
+import json
+from dotenv import load_dotenv
+from pipeline.agent import run_agent
+
+load_dotenv()
+
+GOLD_DIR = Path("data/gold")
+INCIDENTS_DIR = Path("data/incidents")
+INCIDENTS_DIR.mkdir(exist_ok=True)
+
 BRONZE_DIR = Path("data/bronze")
 
 CITIES = {
@@ -224,6 +234,45 @@ def _check_quality(analysis, context: AssetExecutionContext) -> list[str]:
 
     return failures
 
+
+INCIDENTS_DIR.mkdir(exist_ok=True)
+
+def _write_incident_report(
+    analysis,
+    failures: list[str],
+    context: AssetExecutionContext
+) -> None:
+    """
+    Calls the LLM agent to generate plain-English insights,
+    then writes a structured incident report to data/incidents/.
+    """
+    context.log.warning("Generating LLM triage report")
+
+    try:
+        insights = run_agent(analysis)
+    except Exception as e:
+        context.log.error(f"LLM triage failed: {e}")
+        insights = []
+
+    incident = {
+        "timestamp":      datetime.now().isoformat(),
+        "gate_failures":  failures,
+        "llm_insights":   [i.model_dump() for i in insights],
+    }
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    incident_path = INCIDENTS_DIR / f"incident_{timestamp}.json"
+    incident_path.write_text(json.dumps(incident, indent=2))
+
+    context.log.warning(f"Incident report written: {incident_path}")
+
+    # Log the top insight to the Dagster UI directly
+    if insights:
+        top = insights[0]
+        context.log.warning(
+            f"Top insight [{top.severity}]: {top.finding} — {top.recommended_action}"
+        )
+
 DEAD_LETTER_DIR = Path("data/dead_letter")
 
 ROW_VALIDATION_RULES = {
@@ -295,6 +344,8 @@ def _check_quality(analysis, row_count: int, context: AssetExecutionContext) -> 
     return failures
 
 
+REPORTS_DIR.mkdir(exist_ok=True)
+
 @asset(deps=[silver_weather])
 def quality_gate(context: AssetExecutionContext) -> None:
     """
@@ -341,6 +392,7 @@ def quality_gate(context: AssetExecutionContext) -> None:
     analysis = run_analysis(clean_df, dataset_name="silver_weather")
 
     # Write quality report
+    REPORTS_DIR.mkdir(exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     report_path = REPORTS_DIR / f"quality_report_{timestamp}.json"
     report_path.write_text(analysis.model_dump_json(indent=2))
@@ -352,6 +404,7 @@ def quality_gate(context: AssetExecutionContext) -> None:
     if failures:
         failure_summary = "\n".join(f"  - {f}" for f in failures)
         context.log.error(f"Quality gate FAILED:\n{failure_summary}")
+        _write_incident_report(analysis, failures, context)
         raise ValueError(
             f"Quality gate failed with {len(failures)} issue(s):\n{failure_summary}"
         )
@@ -359,3 +412,72 @@ def quality_gate(context: AssetExecutionContext) -> None:
     context.log.info(
         f"Quality gate PASSED — {len(clean_df)} clean rows ready for gold promotion"
     )
+
+
+@asset(deps=["quality_gate"])
+def gold_weather(context: AssetExecutionContext) -> pd.DataFrame:
+    """
+    Promotes clean silver data to the gold layer.
+    Only runs if the quality gate passed.
+    Writes the trusted dataset to data/gold/.
+    """
+    context.log.info("Promoting clean data to gold layer")
+
+    # Load the latest clean silver file
+    files = sorted(SILVER_DIR.glob("weather_*.parquet"))
+    if not files:
+        raise FileNotFoundError("No silver files found for gold promotion.")
+    latest = files[-1]
+    df = pd.read_parquet(latest).drop(columns=["source_file"], errors="ignore")
+
+    # Remove any quarantine column if present
+    df = df.drop(columns=["_quarantine_reason"], errors="ignore")
+
+    # Add promotion timestamp
+    df["promoted_at"] = datetime.now().isoformat()
+
+    # Write to gold layer
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_path = GOLD_DIR / f"weather_{timestamp}.parquet"
+    df.to_parquet(output_path, index=False)
+
+    context.log.info(f"Gold file written: {output_path}")
+    context.log.info(f"Promoted {df.shape[0]} rows to gold layer")
+
+    return df
+
+    # Write quarantined rows to dead-letter queue
+    if len(quarantine_df) > 0:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dl_path = DEAD_LETTER_DIR / f"quarantine_{timestamp}.parquet"
+        quarantine_df.to_parquet(dl_path, index=False)
+        context.log.warning(
+            f"Quarantined {len(quarantine_df)} row(s) → {dl_path}"
+        )
+        for _, row in quarantine_df.iterrows():
+            context.log.warning(
+                f"  {row.get('city', 'unknown')}: {row['_quarantine_reason']}"
+            )
+    else:
+        context.log.info("No rows quarantined")
+
+    # Run EDA analysis on clean rows only
+    context.log.info("Running EDA analysis on clean rows")
+    analysis = run_analysis(clean_df, dataset_name="silver_weather")
+
+    # Write quality report
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    report_path = REPORTS_DIR / f"quality_report_{timestamp}.json"
+    report_path.write_text(analysis.model_dump_json(indent=2))
+    context.log.info(f"Quality report written: {report_path}")
+
+    # Dataset-level threshold check on clean rows
+    failures = _check_quality(analysis, len(clean_df), context)
+
+    if failures:
+        failure_summary = "\n".join(f"  - {f}" for f in failures)
+        context.log.error(f"Quality gate FAILED:\n{failure_summary}")
+        _write_incident_report(analysis, failures, context)
+        raise ValueError(
+            f"Quality gate failed with {len(failures)} issue(s):\n{failure_summary}"
+        )

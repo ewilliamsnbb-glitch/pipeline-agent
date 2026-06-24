@@ -7,8 +7,10 @@ requires-python = ">=3.12"
 dependencies = [
     "dagster>=1.13.10",
     "dagster-webserver>=1.13.10",
+    "groq>=1.5.0",
     "pandas>=3.0.3",
     "pyarrow>=24.0.0",
+    "python-dotenv>=1.2.2",
     "requests>=2.34.2",
     "scipy>=1.18.0",
 ]
