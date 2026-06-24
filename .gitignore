@@ -10,3 +10,10 @@ wheels/
 .venv
 
 .tmp_dagster_home_*/
+data/bronze/
+data/silver/
+data/gold/
+data/dead_letter/
+data/incidents/
+data/reports/
+.env
