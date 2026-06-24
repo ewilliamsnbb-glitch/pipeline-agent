@@ -3,7 +3,7 @@ import math
 
 from itertools import combinations
 
-from models import (
+from pipeline.models import (
     CategoricalColumnSummary,
     CategoricalSummary,
     ColumnCorrelation,

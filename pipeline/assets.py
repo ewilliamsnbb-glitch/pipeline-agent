@@ -178,3 +178,91 @@ def silver_weather(context: AssetExecutionContext) -> pd.DataFrame:
     context.log.info(f"Final shape: {df.shape[0]} rows × {df.shape[1]} columns")
 
     return df
+
+import json
+from pipeline.analyse import run_analysis
+
+GOLD_DIR = Path("data/gold")
+REPORTS_DIR = Path("data/reports")
+REPORTS_DIR.mkdir(exist_ok=True)
+
+QUALITY_THRESHOLDS = {
+    "max_outlier_count":   2,   # fail if more than 2 outliers in any numeric column
+    "max_null_rate":       0.2, # fail if more than 20% nulls in any column
+    "min_row_count":       3,   # fail if fewer than 3 cities returned
+}
+
+
+def _check_quality(analysis, context: AssetExecutionContext) -> list[str]:
+    """
+    Applies threshold policy to a DatasetAnalysis object.
+    Returns a list of failure reasons. Empty list means pass.
+    """
+    failures = []
+
+    # Check row count
+    row_count = analysis.schema_profile.n_rows
+    if row_count < QUALITY_THRESHOLDS["min_row_count"]:
+        failures.append(
+            f"Row count too low: {row_count} < {QUALITY_THRESHOLDS['min_row_count']}"
+        )
+
+    # Check outliers
+    for col_outlier in analysis.outlier_report.columns:
+        if col_outlier.outlier_count > QUALITY_THRESHOLDS["max_outlier_count"]:
+            failures.append(
+                f"Outliers in '{col_outlier.name}': {col_outlier.outlier_count} exceed threshold of {QUALITY_THRESHOLDS['max_outlier_count']}"
+            )
+
+    # Check null rates
+    for col_profile in analysis.schema_profile.columns:
+        null_rate = col_profile.null_count / row_count if row_count > 0 else 0
+        if null_rate > QUALITY_THRESHOLDS["max_null_rate"]:
+            failures.append(
+                f"Null rate in '{col_profile.name}': {null_rate:.1%} exceeds threshold of {QUALITY_THRESHOLDS['max_null_rate']:.1%}"
+            )
+
+    return failures
+
+
+@asset(deps=[silver_weather])
+def quality_gate(context: AssetExecutionContext) -> None:
+    """
+    Runs the EDA analysis layer on the latest silver dataset.
+    Writes a quality report JSON.
+    Raises an error if quality thresholds are breached — blocking gold promotion.
+    """
+    context.log.info("Loading latest silver file")
+
+    # Load latest silver file
+    files = sorted(SILVER_DIR.glob("weather_*.parquet"))
+    if not files:
+        raise FileNotFoundError("No silver files found.")
+    latest = files[-1]
+    df = pd.read_parquet(latest)
+    context.log.info(f"Loaded: {latest.name} — {df.shape[0]} rows")
+
+    # Drop the provenance column before analysis — it's metadata, not data
+    df_for_analysis = df.drop(columns=["source_file"], errors="ignore")
+
+    # Run the full EDA analysis
+    context.log.info("Running EDA analysis layer")
+    analysis = run_analysis(df_for_analysis, dataset_name="silver_weather")
+
+    # Serialise the full report to JSON — always, pass or fail
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    report_path = REPORTS_DIR / f"quality_report_{timestamp}.json"
+    report_path.write_text(analysis.model_dump_json(indent=2))
+    context.log.info(f"Quality report written: {report_path}")
+
+    # Apply threshold policy
+    failures = _check_quality(analysis, context)
+
+    if failures:
+        failure_summary = "\n".join(f"  - {f}" for f in failures)
+        context.log.error(f"Quality gate FAILED:\n{failure_summary}")
+        raise ValueError(
+            f"Quality gate failed with {len(failures)} issue(s):\n{failure_summary}"
+        )
+
+    context.log.info("Quality gate PASSED — silver data is clean")
