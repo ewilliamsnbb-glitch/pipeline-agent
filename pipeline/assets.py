@@ -234,18 +234,77 @@ def _check_quality(analysis, context: AssetExecutionContext) -> list[str]:
 
     return failures
 
+from pipeline.agent import run_agent, diagnose_anomaly
+
+
+def _diagnose_quarantined_rows(
+    full_df: pd.DataFrame,
+    full_analysis,
+    quarantine_df: pd.DataFrame,
+    context: AssetExecutionContext,
+) -> list[dict]:
+    """
+    Calls diagnose_anomaly() for each quarantined row's failing column.
+    Returns a list of dicts ready for serialisation into the incident report.
+    """
+    context.log.info(
+        f"Diagnosing {len(quarantine_df)} quarantined row(s) with LLM"
+    )
+
+    diagnoses = []
+
+    for idx, row in quarantine_df.iterrows():
+        reason = row["_quarantine_reason"]
+        # The reason looks like "temperature_c=450.0 fails validation"
+        # Extract the column name (everything before the first '=')
+        col_name = reason.split("=")[0].strip()
+
+        if col_name not in full_df.columns:
+            context.log.warning(
+                f"Could not identify column for diagnosis: {reason}"
+            )
+            continue
+
+        try:
+            diagnosis = diagnose_anomaly(
+                df=full_df,
+                analysis=full_analysis,
+                column_name=col_name,
+                row_index=idx,
+            )
+            diagnoses.append({
+                "row_index":         int(idx),
+                "city":              row.get("city", "unknown"),
+                "column":            col_name,
+                "value":             row[col_name],
+                "quarantine_reason": reason,
+                "diagnosis":         diagnosis.model_dump(),
+            })
+            context.log.warning(
+                f"  Diagnosis [{diagnosis.likely_cause}] for {row.get('city')}: {diagnosis.explanation[:120]}..."
+            )
+        except Exception as e:
+            context.log.error(
+                f"Diagnosis failed for row {idx}: {e}"
+            )
+
+    return diagnoses
+
 
 INCIDENTS_DIR.mkdir(exist_ok=True)
 
 def _write_incident_report(
     analysis,
     failures: list[str],
+    quarantine_diagnoses: list[dict],
     context: AssetExecutionContext
 ) -> None:
     """
     Calls the LLM agent to generate plain-English insights,
-    then writes a structured incident report to data/incidents/.
+    then writes a structured incident report including
+    per-row diagnoses for quarantined data.
     """
+    INCIDENTS_DIR.mkdir(exist_ok=True)
     context.log.warning("Generating LLM triage report")
 
     try:
@@ -255,9 +314,10 @@ def _write_incident_report(
         insights = []
 
     incident = {
-        "timestamp":      datetime.now().isoformat(),
-        "gate_failures":  failures,
-        "llm_insights":   [i.model_dump() for i in insights],
+        "timestamp":              datetime.now().isoformat(),
+        "gate_failures":          failures,
+        "llm_insights":           [i.model_dump() for i in insights],
+        "quarantine_diagnoses":   quarantine_diagnoses,
     }
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -266,7 +326,6 @@ def _write_incident_report(
 
     context.log.warning(f"Incident report written: {incident_path}")
 
-    # Log the top insight to the Dagster UI directly
     if insights:
         top = insights[0]
         context.log.warning(
@@ -372,8 +431,18 @@ def quality_gate(context: AssetExecutionContext) -> None:
         f"Row validation: {len(clean_df)} clean, {len(quarantine_df)} quarantined"
     )
 
-    # Write quarantined rows to dead-letter queue
+    # Run EDA analysis on the FULL silver dataset (before quarantine)
+    # This gives diagnose_anomaly() the statistical context it needs.
+    context.log.info("Running EDA analysis on full silver dataset")
+    full_analysis = run_analysis(df_for_validation, dataset_name="silver_weather_full")
+
+    # Diagnose each quarantined row using the LLM
+    quarantine_diagnoses = []
     if len(quarantine_df) > 0:
+        quarantine_diagnoses = _diagnose_quarantined_rows(
+            df_for_validation, full_analysis, quarantine_df, context
+        )
+
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         dl_path = DEAD_LETTER_DIR / f"quarantine_{timestamp}.parquet"
         quarantine_df.to_parquet(dl_path, index=False)
@@ -387,9 +456,8 @@ def quality_gate(context: AssetExecutionContext) -> None:
     else:
         context.log.info("No rows quarantined")
 
-    # Run EDA analysis on clean rows only
-    context.log.info("Running EDA analysis on clean rows")
-    analysis = run_analysis(clean_df, dataset_name="silver_weather")
+    # Re-run analysis on clean rows for the quality gate decision
+    analysis = run_analysis(clean_df, dataset_name="silver_weather") if len(clean_df) > 0 else full_analysis
 
     # Write quality report
     REPORTS_DIR.mkdir(exist_ok=True)
@@ -404,14 +472,10 @@ def quality_gate(context: AssetExecutionContext) -> None:
     if failures:
         failure_summary = "\n".join(f"  - {f}" for f in failures)
         context.log.error(f"Quality gate FAILED:\n{failure_summary}")
-        _write_incident_report(analysis, failures, context)
+        _write_incident_report(analysis, failures, quarantine_diagnoses, context)
         raise ValueError(
             f"Quality gate failed with {len(failures)} issue(s):\n{failure_summary}"
         )
-
-    context.log.info(
-        f"Quality gate PASSED — {len(clean_df)} clean rows ready for gold promotion"
-    )
 
 
 @asset(deps=["quality_gate"])
