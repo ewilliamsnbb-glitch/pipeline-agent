@@ -1,0 +1,169 @@
+{
+  "dataset_name": "silver_weather",
+  "analysed_at": "2026-06-24T19:33:00.209112+00:00",
+  "n_rows": 3,
+  "n_columns": 6,
+  "schema_profile": {
+    "n_rows": 3,
+    "n_columns": 6,
+    "columns": [
+      {
+        "name": "city",
+        "dtype": "string",
+        "non_null_count": 3,
+        "null_count": 0,
+        "null_pct": 0.0,
+        "n_unique": 3
+      },
+      {
+        "name": "temperature_c",
+        "dtype": "float64",
+        "non_null_count": 3,
+        "null_count": 0,
+        "null_pct": 0.0,
+        "n_unique": 3
+      },
+      {
+        "name": "windspeed_kmh",
+        "dtype": "float64",
+        "non_null_count": 3,
+        "null_count": 0,
+        "null_pct": 0.0,
+        "n_unique": 3
+      },
+      {
+        "name": "weathercode",
+        "dtype": "int64",
+        "non_null_count": 3,
+        "null_count": 0,
+        "null_pct": 0.0,
+        "n_unique": 2
+      },
+      {
+        "name": "is_day",
+        "dtype": "int64",
+        "non_null_count": 3,
+        "null_count": 0,
+        "null_pct": 0.0,
+        "n_unique": 1
+      },
+      {
+        "name": "fetch_time",
+        "dtype": "string",
+        "non_null_count": 3,
+        "null_count": 0,
+        "null_pct": 0.0,
+        "n_unique": 1
+      }
+    ]
+  },
+  "numeric_summary": {
+    "columns": [
+      {
+        "name": "temperature_c",
+        "count": 3,
+        "mean": 32.9,
+        "median": 30.9,
+        "std": 5.008991914547279,
+        "min": 29.2,
+        "q1": 30.049999999999997,
+        "q3": 34.75,
+        "max": 38.6,
+        "skew": 1.5103169527131113
+      },
+      {
+        "name": "windspeed_kmh",
+        "count": 3,
+        "mean": 6.5,
+        "median": 6.6,
+        "std": 1.8520259177452139,
+        "min": 4.6,
+        "q1": 5.6,
+        "q3": 7.45,
+        "max": 8.3,
+        "skew": -0.24226877299508467
+      },
+      {
+        "name": "weathercode",
+        "count": 3,
+        "mean": 1.6666666666666667,
+        "median": 1.0,
+        "std": 1.1547005383792517,
+        "min": 1.0,
+        "q1": 1.0,
+        "q3": 2.0,
+        "max": 3.0,
+        "skew": 1.7320508075688767
+      },
+      {
+        "name": "is_day",
+        "count": 3,
+        "mean": 1.0,
+        "median": 1.0,
+        "std": 0.0,
+        "min": 1.0,
+        "q1": 1.0,
+        "q3": 1.0,
+        "max": 1.0,
+        "skew": 0.0
+      }
+    ]
+  },
+  "categorical_summary": {
+    "columns": [
+      {
+        "name": "city",
+        "count": 3,
+        "n_unique": 3,
+        "mode": "Paris",
+        "mode_count": 1,
+        "mode_pct": 33.33,
+        "top_values": [
+          {
+            "value": "Paris",
+            "count": 1,
+            "pct": 33.33
+          },
+          {
+            "value": "Berlin",
+            "count": 1,
+            "pct": 33.33
+          },
+          {
+            "value": "Rome",
+            "count": 1,
+            "pct": 33.33
+          }
+        ],
+        "entropy": 1.584962500721156
+      },
+      {
+        "name": "fetch_time",
+        "count": 3,
+        "n_unique": 1,
+        "mode": "2026-06-24T18:45",
+        "mode_count": 3,
+        "mode_pct": 100.0,
+        "top_values": [
+          {
+            "value": "2026-06-24T18:45",
+            "count": 3,
+            "pct": 100.0
+          }
+        ],
+        "entropy": -0.0
+      }
+    ]
+  },
+  "outlier_report": {
+    "columns": []
+  },
+  "correlation_report": {
+    "pairs": []
+  },
+  "missingness_report": {
+    "total_rows": 3,
+    "columns_with_nulls": [],
+    "pair_correlations": []
+  }
+}

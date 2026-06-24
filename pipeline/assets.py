@@ -224,17 +224,88 @@ def _check_quality(analysis, context: AssetExecutionContext) -> list[str]:
 
     return failures
 
+DEAD_LETTER_DIR = Path("data/dead_letter")
+
+ROW_VALIDATION_RULES = {
+    "temperature_c": lambda v: -90 <= v <= 60,
+    "windspeed_kmh": lambda v: v >= 0,
+    "weathercode":   lambda v: v >= 0,
+}
+
+
+def _validate_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Applies row-level validation rules to the silver DataFrame.
+    Returns (clean_df, quarantine_df).
+    Quarantine rows have an extra 'quarantine_reason' column.
+    """
+    reasons = []
+
+    for idx, row in df.iterrows():
+        row_reasons = []
+        for col, rule in ROW_VALIDATION_RULES.items():
+            if col in row and pd.notna(row[col]):
+                if not rule(row[col]):
+                    row_reasons.append(
+                        f"{col}={row[col]} fails validation"
+                    )
+            elif col in row and pd.isna(row[col]):
+                row_reasons.append(f"{col} is null")
+        reasons.append("; ".join(row_reasons) if row_reasons else None)
+
+    df = df.copy()
+    df["_quarantine_reason"] = reasons
+
+    quarantine_df = df[df["_quarantine_reason"].notna()].copy()
+    clean_df = df[df["_quarantine_reason"].isna()].drop(
+        columns=["_quarantine_reason"]
+    )
+
+    return clean_df, quarantine_df
+
+
+def _check_quality(analysis, row_count: int, context: AssetExecutionContext) -> list[str]:
+    """
+    Applies dataset-level threshold policy to a DatasetAnalysis object.
+    Returns a list of failure reasons. Empty list means pass.
+    """
+    failures = []
+
+    # Check row count
+    if row_count < QUALITY_THRESHOLDS["min_row_count"]:
+        failures.append(
+            f"Row count too low after quarantine: {row_count} < {QUALITY_THRESHOLDS['min_row_count']}"
+        )
+
+    # Check outliers
+    for col_outlier in analysis.outlier_report.columns:
+        if col_outlier.outlier_count > QUALITY_THRESHOLDS["max_outlier_count"]:
+            failures.append(
+                f"Outliers in '{col_outlier.name}': {col_outlier.outlier_count} exceed threshold of {QUALITY_THRESHOLDS['max_outlier_count']}"
+            )
+
+    # Check null rates
+    for col_profile in analysis.schema_profile.columns:
+        null_rate = col_profile.null_count / row_count if row_count > 0 else 0
+        if null_rate > QUALITY_THRESHOLDS["max_null_rate"]:
+            failures.append(
+                f"Null rate in '{col_profile.name}': {null_rate:.1%} exceeds threshold of {QUALITY_THRESHOLDS['max_null_rate']:.1%}"
+            )
+
+    return failures
+
 
 @asset(deps=[silver_weather])
 def quality_gate(context: AssetExecutionContext) -> None:
     """
-    Runs the EDA analysis layer on the latest silver dataset.
-    Writes a quality report JSON.
-    Raises an error if quality thresholds are breached — blocking gold promotion.
+    Validates silver data at row level and dataset level.
+    - Bad rows are quarantined to the dead-letter queue.
+    - Clean rows are analysed against threshold policy.
+    - If thresholds are breached, gold promotion is blocked.
+    - A quality report JSON is always written.
     """
     context.log.info("Loading latest silver file")
 
-    # Load latest silver file
     files = sorted(SILVER_DIR.glob("weather_*.parquet"))
     if not files:
         raise FileNotFoundError("No silver files found.")
@@ -242,21 +313,41 @@ def quality_gate(context: AssetExecutionContext) -> None:
     df = pd.read_parquet(latest)
     context.log.info(f"Loaded: {latest.name} — {df.shape[0]} rows")
 
-    # Drop the provenance column before analysis — it's metadata, not data
-    df_for_analysis = df.drop(columns=["source_file"], errors="ignore")
+    # Row-level validation
+    df_for_validation = df.drop(columns=["source_file"], errors="ignore")
+    clean_df, quarantine_df = _validate_rows(df_for_validation)
 
-    # Run the full EDA analysis
-    context.log.info("Running EDA analysis layer")
-    analysis = run_analysis(df_for_analysis, dataset_name="silver_weather")
+    context.log.info(
+        f"Row validation: {len(clean_df)} clean, {len(quarantine_df)} quarantined"
+    )
 
-    # Serialise the full report to JSON — always, pass or fail
+    # Write quarantined rows to dead-letter queue
+    if len(quarantine_df) > 0:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dl_path = DEAD_LETTER_DIR / f"quarantine_{timestamp}.parquet"
+        quarantine_df.to_parquet(dl_path, index=False)
+        context.log.warning(
+            f"Quarantined {len(quarantine_df)} row(s) → {dl_path}"
+        )
+        for _, row in quarantine_df.iterrows():
+            context.log.warning(
+                f"  {row.get('city', 'unknown')}: {row['_quarantine_reason']}"
+            )
+    else:
+        context.log.info("No rows quarantined")
+
+    # Run EDA analysis on clean rows only
+    context.log.info("Running EDA analysis on clean rows")
+    analysis = run_analysis(clean_df, dataset_name="silver_weather")
+
+    # Write quality report
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     report_path = REPORTS_DIR / f"quality_report_{timestamp}.json"
     report_path.write_text(analysis.model_dump_json(indent=2))
     context.log.info(f"Quality report written: {report_path}")
 
-    # Apply threshold policy
-    failures = _check_quality(analysis, context)
+    # Dataset-level threshold check on clean rows
+    failures = _check_quality(analysis, len(clean_df), context)
 
     if failures:
         failure_summary = "\n".join(f"  - {f}" for f in failures)
@@ -265,4 +356,6 @@ def quality_gate(context: AssetExecutionContext) -> None:
             f"Quality gate failed with {len(failures)} issue(s):\n{failure_summary}"
         )
 
-    context.log.info("Quality gate PASSED — silver data is clean")
+    context.log.info(
+        f"Quality gate PASSED — {len(clean_df)} clean rows ready for gold promotion"
+    )
