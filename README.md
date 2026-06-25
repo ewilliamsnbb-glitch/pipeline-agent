@@ -5,7 +5,7 @@ A production-grade data pipeline that ingests, validates, diagnoses, and serves 
 
 When something goes wrong, this pipeline does not just fail. It quarantines bad rows, generates plain-English diagnoses of what went wrong, writes a structured incident report, and continues operating in a degraded but honest state — explicitly signalling to downstream consumers when the data they are receiving is stale.
 
-![Architecture](docs/architecture.svg)
+![Architecture](docs/architecture.png)
 
 ---
 
