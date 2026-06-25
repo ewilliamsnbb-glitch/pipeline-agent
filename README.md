@@ -110,7 +110,7 @@ pipeline-agent/
 
 ├── docs/
 
-│   └── architecture.svg
+│   └── architecture.png
 
 └── data/                  # bronze/silver/gold/dead_letter/incidents/reports (gitignored)
 
