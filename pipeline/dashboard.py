@@ -106,24 +106,85 @@ with chart_col2:
 # ----- Recent incidents -----
 
 st.subheader("Recent incidents")
+
 if health["recent_incident_count"] == 0:
     st.info("No recent incidents recorded. The pipeline has been healthy.")
 else:
     st.warning(
         f"{health['recent_incident_count']} incident(s) recorded recently. "
-        "Each represents a pipeline run where the quality gate blocked promotion."
+        "Each represents a pipeline run where the quality gate blocked promotion. "
+        "Click any incident below to read the plain-English report."
     )
-    incidents_df = pd.DataFrame({
-        "Incident file": health["recent_incidents"],
-    })
-    st.dataframe(incidents_df, use_container_width=True, hide_index=True)
 
+    from pathlib import Path
+    import json as _json
 
-# ----- Footer -----
+    INCIDENTS_DIR = Path("data/incidents")
 
-st.divider()
-st.caption(
-    f"Dashboard refreshed at {datetime.now().strftime('%H:%M:%S')}. "
-    f"Source file: `{data['source_file']}`. "
-    "Data fetched from the FastAPI serving layer — not from disk directly."
-)
+    for incident_filename in health["recent_incidents"]:
+        incident_path = INCIDENTS_DIR / incident_filename
+        if not incident_path.exists():
+            continue
+
+        # Pull a friendly timestamp out of the filename: incident_YYYYMMDD_HHMMSS.json
+        try:
+            ts_part = incident_filename.replace("incident_", "").replace(".json", "")
+            dt = datetime.strptime(ts_part, "%Y%m%d_%H%M%S")
+            friendly_ts = dt.strftime("%d %b %Y at %H:%M:%S")
+        except Exception:
+            friendly_ts = incident_filename
+
+        with st.expander(f"🚨 Incident on {friendly_ts}"):
+            incident = _json.loads(incident_path.read_text())
+
+            # 1. Why the gate failed
+            st.markdown("**Why the quality gate failed**")
+            for failure in incident.get("gate_failures", []):
+                st.markdown(f"- {failure}")
+
+            # 2. Dataset-level LLM insights
+            insights = incident.get("llm_insights", [])
+            if insights:
+                st.markdown("**Dataset-level findings (LLM-generated)**")
+                for ins in insights:
+                    severity = ins.get("severity", "unknown").upper()
+                    severity_colour = {
+                        "HIGH":   "🔴",
+                        "MEDIUM": "🟡",
+                        "LOW":    "🟢",
+                    }.get(severity, "⚪")
+                    st.markdown(f"{severity_colour} **[{severity}]** {ins.get('finding', '')}")
+                    cols_involved = ins.get("columns_involved", [])
+                    if cols_involved:
+                        st.caption(f"Columns involved: {', '.join(cols_involved)}")
+                    action = ins.get("recommended_action")
+                    if action:
+                        st.markdown(f"&nbsp;&nbsp;&nbsp;&nbsp;➡️ _Recommended action:_ {action}")
+                    st.markdown("")
+
+            # 3. Per-row diagnoses
+            diagnoses = incident.get("quarantine_diagnoses", [])
+            if diagnoses:
+                st.markdown("**Quarantined rows — individual diagnoses**")
+                for d in diagnoses:
+                    diag = d.get("diagnosis", {})
+                    city = d.get("city", "unknown")
+                    column = d.get("column", "")
+                    value = d.get("value", "")
+                    cause = diag.get("likely_cause", "unknown")
+                    confidence = diag.get("confidence", "unknown")
+                    explanation = diag.get("explanation", "")
+
+                    cause_label = {
+                        "data_error":           "🛠️ Likely data error",
+                        "genuine_extreme":      "📈 Likely genuine extreme value",
+                        "insufficient_context": "❓ Insufficient context",
+                    }.get(cause, cause)
+
+                    st.markdown(
+                        f"**{city}** — `{column}` = `{value}` &nbsp;&nbsp;"
+                        f"{cause_label} ({confidence} confidence)"
+                    )
+                    st.markdown(f"> {explanation}")
+                    st.markdown("")
+
