@@ -15,16 +15,38 @@ INCIDENTS_DIR = Path("data/incidents")
 CHROMA_DIR = Path("data/chroma")
 CHROMA_DIR.mkdir(exist_ok=True)
 
+# BGE is an asymmetric retrieval model trained for "short question -> longer
+# passage" search. It outperforms MiniLM on retrieval and supports a query-side
+# instruction prefix (see QUERY_INSTRUCTION) that closes the question/document gap.
 EMBEDDING_FN = embedding_functions.SentenceTransformerEmbeddingFunction(
-    model_name="all-MiniLM-L6-v2"
+    model_name="BAAI/bge-small-en-v1.5"
 )
+
+# Prepended to the QUERY only (never the documents). This is how BGE asymmetric
+# retrieval is meant to be used and materially lifts the match scores.
+QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
+
+COLLECTION_NAME = "pipeline_knowledge_base"
+
+# Cosine distance gives a bounded, interpretable score: similarity = 1 - distance,
+# which lands in [0, 1] for these embeddings. That is what powers the grounding badge.
+COLLECTION_METADATA = {"hnsw:space": "cosine"}
+
+# Similarity thresholds for the grounding-strength badge. BGE has a higher baseline
+# similarity than MiniLM, so these are tuned upward to stay meaningful.
+SIMILARITY_STRONG = 0.6
+SIMILARITY_LOOSE = 0.5
+
+
+def _get_chroma_client():
+    return chromadb.PersistentClient(path=str(CHROMA_DIR))
 
 
 def _get_chroma_collection():
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-    return client.get_or_create_collection(
-        name="pipeline_knowledge_base",
+    return _get_chroma_client().get_or_create_collection(
+        name=COLLECTION_NAME,
         embedding_function=EMBEDDING_FN,
+        metadata=COLLECTION_METADATA,
     )
 
 
@@ -37,88 +59,242 @@ def _get_api_key():
     return api_key
 
 
-def _quality_report_to_text(report, filename):
-    lines = [f"Quality report: {filename}"]
+# --- Chunking ---------------------------------------------------------------
+# Instead of embedding a whole report as one vector (which averages every finding
+# together and blurs the signal), we split each report into small, self-contained
+# chunks — one per finding/outlier/diagnosis. Each chunk is natural-language and
+# carries enough context (filename, dataset, timestamp) to stand alone, so a query
+# matches a tight, focused passage rather than a diluted document.
+# Each chunk is a dict: {"section": str, "text": str}.
+
+
+def _quality_report_chunks(report, filename):
     schema = report.get("schema_profile", {})
-    lines.append(f"Dataset: {report.get('dataset_name', 'unknown')}")
-    lines.append(f"Rows: {schema.get('n_rows', 'unknown')}, Columns: {schema.get('n_columns', 'unknown')}")
+    dataset = report.get("dataset_name", "unknown")
+    n_rows = schema.get("n_rows", report.get("n_rows", "unknown"))
+    n_cols = schema.get("n_columns", report.get("n_columns", "unknown"))
+
+    chunks = [{
+        "section": "summary",
+        "text": (
+            f"Quality report {filename} for dataset '{dataset}'. "
+            f"The dataset has {n_rows} rows and {n_cols} columns. "
+            "This record summarises the data quality check for one pipeline run."
+        ),
+    }]
+
     for col in report.get("outlier_report", {}).get("columns", []):
         if col.get("outlier_count", 0) > 0:
-            lines.append(f"Outliers in '{col['name']}': {col['outlier_count']}. IQR: {col['lower_bound']:.2f} to {col['upper_bound']:.2f}.")
-    for col in report.get("schema_profile", {}).get("columns", []):
+            chunks.append({
+                "section": "outlier",
+                "text": (
+                    f"Quality report {filename}: anomaly / outlier finding. "
+                    f"Column '{col['name']}' had {col['outlier_count']} outlier value(s) — "
+                    "anomalies or extreme values outside the normal range. "
+                    f"The expected range (IQR bounds) was {col['lower_bound']:.2f} to {col['upper_bound']:.2f}. "
+                    "Values outside this range were flagged as potential data quality issues."
+                ),
+            })
+
+    for col in schema.get("columns", []):
         if col.get("null_count", 0) > 0:
-            lines.append(f"Nulls in '{col['name']}': {col['null_count']}.")
-    return "\n".join(lines)
+            chunks.append({
+                "section": "null",
+                "text": (
+                    f"Quality report {filename}: missing-data finding. "
+                    f"Column '{col['name']}' had {col['null_count']} missing or null value(s). "
+                    "Missing values can indicate data collection problems or quality issues."
+                ),
+            })
+
+    return chunks
 
 
-def _incident_report_to_text(report, filename):
-    lines = [f"Incident report: {filename}"]
-    lines.append(f"Timestamp: {report.get('timestamp', 'unknown')}")
-    for failure in report.get("gate_failures", []):
-        lines.append(f"Gate failure: {failure}")
-    for insight in report.get("llm_insights", []):
-        lines.append(f"LLM insight [{insight.get('severity', '').upper()}]: {insight.get('finding', '')} Action: {insight.get('recommended_action', '')}")
+def _incident_report_chunks(report, filename):
+    ts = report.get("timestamp", "unknown")
+    failures = report.get("gate_failures", [])
+
+    summary = (
+        f"Incident report {filename} from {ts}. "
+        "The quality gate blocked promotion to gold for this run. "
+    )
+    if failures:
+        summary += f"Gate failure reasons: {'; '.join(failures)}. "
+    summary += (
+        "An incident means the pipeline detected a serious data quality problem "
+        "and stopped bad data from progressing."
+    )
+    chunks = [{"section": "summary", "text": summary}]
+
+    for ins in report.get("llm_insights", []):
+        cols = ins.get("columns_involved", [])
+        text = (
+            f"Incident report {filename} ({ts}): dataset-level finding, "
+            f"severity {ins.get('severity', 'unknown').upper()}. "
+            f"{ins.get('finding', '')} "
+            f"Recommended action: {ins.get('recommended_action', 'none given')}. "
+        )
+        if cols:
+            text += f"Columns involved: {', '.join(cols)}."
+        chunks.append({"section": "insight", "text": text})
+
     for diag in report.get("quarantine_diagnoses", []):
         d = diag.get("diagnosis", {})
-        lines.append(f"Row diagnosis - {diag.get('city', 'unknown')}, column '{diag.get('column', '')}', value {diag.get('value', '')}: {d.get('explanation', '')} Cause: {d.get('likely_cause', '')}. Confidence: {d.get('confidence', '')}.")
-    return "\n".join(lines)
+        chunks.append({
+            "section": "diagnosis",
+            "text": (
+                f"Incident report {filename} ({ts}): row-level diagnosis for "
+                f"city {diag.get('city', 'unknown')}. "
+                f"Column '{diag.get('column', '')}' had value {diag.get('value', '')}. "
+                f"Likely cause: {d.get('likely_cause', 'unknown')} "
+                f"({d.get('confidence', 'unknown')} confidence). "
+                f"Explanation: {d.get('explanation', '')}"
+            ),
+        })
+
+    return chunks
 
 
 def index_documents(force_reindex=False):
+    # A forced rebuild deletes and recreates the collection so the cosine metric
+    # actually takes effect (Chroma cannot change an existing collection's metric)
+    # and any stale documents are dropped.
+    if force_reindex:
+        try:
+            _get_chroma_client().delete_collection(COLLECTION_NAME)
+        except Exception:
+            pass
     collection = _get_chroma_collection()
     existing_ids = set(collection.get()["ids"])
     documents, ids, metadatas = [], [], []
+    indexed_at = datetime.now().isoformat()
+
+    def _add(source_type, filename, chunks):
+        for i, chunk in enumerate(chunks):
+            doc_id = f"{source_type}_{filename}_{chunk['section']}_{i}"
+            if doc_id in existing_ids and not force_reindex:
+                continue
+            documents.append(chunk["text"])
+            ids.append(doc_id)
+            metadatas.append({
+                "type": source_type,
+                "filename": filename,
+                "section": chunk["section"],
+                "indexed_at": indexed_at,
+            })
+
     for path in sorted(REPORTS_DIR.glob("quality_report_*.json")):
-        doc_id = f"quality_{path.stem}"
-        if doc_id in existing_ids and not force_reindex:
-            continue
         try:
             report = json.loads(path.read_text())
-            documents.append(_quality_report_to_text(report, path.name))
-            ids.append(doc_id)
-            metadatas.append({"type": "quality_report", "filename": path.name, "indexed_at": datetime.now().isoformat()})
+            _add("quality_report", path.name, _quality_report_chunks(report, path.name))
         except Exception as e:
             print(f"Skipping {path.name}: {e}")
+
     for path in sorted(INCIDENTS_DIR.glob("incident_*.json")):
-        doc_id = f"incident_{path.stem}"
-        if doc_id in existing_ids and not force_reindex:
-            continue
         try:
             report = json.loads(path.read_text())
-            documents.append(_incident_report_to_text(report, path.name))
-            ids.append(doc_id)
-            metadatas.append({"type": "incident_report", "filename": path.name, "indexed_at": datetime.now().isoformat()})
+            _add("incident_report", path.name, _incident_report_chunks(report, path.name))
         except Exception as e:
             print(f"Skipping {path.name}: {e}")
+
     if documents:
         collection.upsert(documents=documents, ids=ids, metadatas=metadatas)
     return len(documents)
 
 
-def query_knowledge_base(question, n_results=4):
+def retrieve_context(question, n_results=6):
+    """Retrieve the most relevant chunks for a question.
+
+    Returns a dict the dashboard can render directly:
+      - status: "empty" | "no_match" | "ok"
+      - sources: list of {filename, type, score, text}, best match first
+      - context: the formatted context block to feed the LLM
+      - top_score: similarity of the best match (0..1), or None
+    """
     collection = _get_chroma_collection()
     total_docs = collection.count()
     if total_docs == 0:
-        return "The knowledge base is empty. Click Rebuild first."
-    results = collection.query(query_texts=[question], n_results=min(n_results, total_docs))
-    retrieved_docs = results["documents"][0]
-    retrieved_meta = results["metadatas"][0]
-    if not retrieved_docs:
-        return "No relevant documents found."
-    context_parts = []
-    for doc, meta in zip(retrieved_docs, retrieved_meta):
-        context_parts.append(f"[{meta['type'].replace('_', ' ').title()} - {meta['filename']}]\n{doc}")
-    context = "\n\n---\n\n".join(context_parts)
-    system_prompt = "You are a data quality analyst for a self-healing pipeline. Answer based ONLY on the provided reports. Be specific. Reference column names, values, and findings. If unsure, say so."
+        return {"status": "empty", "sources": [], "context": "", "top_score": None}
+
+    results = collection.query(
+        query_texts=[QUERY_INSTRUCTION + question],
+        n_results=min(n_results, total_docs),
+    )
+    docs = results["documents"][0]
+    metas = results["metadatas"][0]
+    dists = results["distances"][0]
+    if not docs:
+        return {"status": "no_match", "sources": [], "context": "", "top_score": None}
+
+    sources, context_parts = [], []
+    for doc, meta, dist in zip(docs, metas, dists):
+        # Cosine distance -> similarity, clamped to a sane [0, 1] range.
+        score = max(0.0, min(1.0, 1.0 - dist))
+        sources.append({
+            "filename": meta.get("filename", "unknown"),
+            "type": meta.get("type", "unknown"),
+            "section": meta.get("section", ""),
+            "score": score,
+            "text": doc,
+        })
+        context_parts.append(
+            f"[{meta.get('type', 'document').replace('_', ' ').title()} - {meta.get('filename', 'unknown')}]\n{doc}"
+        )
+
+    return {
+        "status": "ok",
+        "sources": sources,
+        "context": "\n\n---\n\n".join(context_parts),
+        "top_score": sources[0]["score"],
+    }
+
+
+def _build_messages(question, context):
+    system_prompt = (
+        "You are a data quality analyst for a self-healing pipeline. "
+        "Answer based ONLY on the provided reports. Be specific. "
+        "Reference column names, values, and findings. If unsure, say so."
+    )
     user_prompt = f"Question: {question}\n\n--- REPORTS ---\n{context}\n--- END ---\n\nAnswer:"
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def stream_answer(question, context):
+    """Yield the LLM answer token-by-token for a given retrieved context.
+
+    Designed to be passed straight to Streamlit's ``st.write_stream``.
+    """
     client = Groq(api_key=_get_api_key())
-    response = client.chat.completions.create(
+    stream = client.chat.completions.create(
         model="llama-3.3-70b-versatile",
-        messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+        messages=_build_messages(question, context),
         temperature=0.2,
         max_tokens=600,
+        stream=True,
     )
-    content = response.choices[0].message.content
-    if content is None:
-        return "The LLM returned an empty response."
-    return content.strip()
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content
+        if delta:
+            yield delta
+
+
+def query_knowledge_base(question, n_results=4):
+    """Non-streaming convenience wrapper.
+
+    Returns {answer, sources, top_score}. The dashboard uses the streaming
+    path (retrieve_context + stream_answer) directly; this exists for any
+    caller that just wants the finished answer plus its evidence.
+    """
+    retrieval = retrieve_context(question, n_results)
+    if retrieval["status"] == "empty":
+        return {"answer": "The knowledge base is empty. Build it first.", "sources": [], "top_score": None}
+    if retrieval["status"] == "no_match" or not retrieval["sources"]:
+        return {"answer": "No relevant documents found.", "sources": [], "top_score": None}
+
+    answer = "".join(stream_answer(question, retrieval["context"])).strip()
+    if not answer:
+        answer = "The LLM returned an empty response."
+    return {"answer": answer, "sources": retrieval["sources"], "top_score": retrieval["top_score"]}

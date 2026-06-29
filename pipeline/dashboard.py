@@ -13,7 +13,13 @@ import requests
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
-from pipeline.rag import index_documents, query_knowledge_base
+from pipeline.rag import (
+    index_documents,
+    retrieve_context,
+    stream_answer,
+    SIMILARITY_STRONG,
+    SIMILARITY_LOOSE,
+)
 
 API_BASE = "http://127.0.0.1:8000"
 
@@ -194,18 +200,19 @@ else:
                     st.markdown("")
 
 
-# ----- RAG Knowledge Base -----
+# ----- RAG Knowledge Base — chat interface -----
 
-st.subheader("Ask the pipeline")
+st.subheader("💬 Ask the pipeline")
 st.caption(
     "Ask any question about historical pipeline runs, quality issues, or data anomalies. "
     "Answers are grounded in actual quality reports and incident records."
 )
 
-col_index, col_count = st.columns([2, 1])
+# Top row: index controls and document count
+col_index, col_count, col_clear = st.columns([2, 1, 1])
 
 with col_index:
-    if st.button("Rebuild knowledge base index"):
+    if st.button("🔄 Rebuild knowledge base index"):
         with st.spinner("Indexing reports and incidents..."):
             n = index_documents(force_reindex=True)
         st.success(f"Indexed {n} document(s) into the knowledge base.")
@@ -218,17 +225,129 @@ with col_count:
     except Exception:
         st.metric("Documents indexed", 0)
 
-question = st.text_input(
-    "Your question",
-    placeholder="e.g. Have there been any temperature anomalies? What columns have had quality issues?"
-)
+with col_clear:
+    st.markdown("&nbsp;", unsafe_allow_html=True)
+    if st.button("🗑️ Clear chat"):
+        st.session_state.chat_history = []
+        st.rerun()
 
-if question:
-    with st.spinner("Searching knowledge base and generating answer..."):
-        answer = query_knowledge_base(question)
-    st.markdown("**Answer:**")
-    st.info(answer)
+# Initialise chat history
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
 
+
+def render_grounding_badge(top_score):
+    """Turn the best retrieval similarity into an honest trust signal."""
+    if top_score is None:
+        return
+    if top_score >= SIMILARITY_STRONG:
+        st.caption(f"🟢 Strong match — answer is well grounded in the records ({top_score:.0%}).")
+    elif top_score >= SIMILARITY_LOOSE:
+        st.caption(f"🟡 Loose match — answer may be only partly grounded ({top_score:.0%}).")
+    else:
+        st.caption(f"🔴 Weak match — few closely related records, treat with caution ({top_score:.0%}).")
+
+
+def render_sources(sources):
+    """Show the receipts: which records the answer was drawn from."""
+    if not sources:
+        return
+    with st.expander(f"📄 Answered from {len(sources)} record(s) — click to inspect"):
+        for s in sources:
+            type_label = s["type"].replace("_", " ").title()
+            section = s.get("section", "")
+            section_label = f" · {section} finding" if section and section != "summary" else ""
+            st.markdown(f"**{type_label}**{section_label} · `{s['filename']}` · match {s['score']:.0%}")
+            st.caption(s["text"])
+
+# Follow-up suggestion pools
+INITIAL_SUGGESTIONS = [
+    "Have there been any temperature anomalies?",
+    "What columns have had quality issues?",
+    "Has the pipeline ever blocked promotion to gold?",
+]
+
+FOLLOWUP_SUGGESTIONS = [
+    "Can you give me more detail on the most severe issue?",
+    "When did the most recent incident occur?",
+    "Which cities have been affected most often?",
+    "What corrective action would you recommend?",
+    "How confident is the diagnosis on those rows?",
+]
+
+# Render conversation history
+chat_container = st.container()
+with chat_container:
+    if not st.session_state.chat_history:
+        # Empty state — show initial suggestions
+        st.markdown("**Try one of these to get started:**")
+        sug_cols = st.columns(3)
+        clicked_suggestion = None
+        for col, suggestion in zip(sug_cols, INITIAL_SUGGESTIONS):
+            with col:
+                if st.button(suggestion, key=f"init_{suggestion}", use_container_width=True):
+                    clicked_suggestion = suggestion
+    else:
+        clicked_suggestion = None
+        for idx, msg in enumerate(st.session_state.chat_history):
+            with st.chat_message(msg["role"], avatar="🧑‍💼" if msg["role"] == "user" else "🤖"):
+                st.markdown(msg["content"])
+                if msg["role"] == "assistant":
+                    render_grounding_badge(msg.get("top_score"))
+                    render_sources(msg.get("sources", []))
+
+        # After the last assistant message, show follow-up suggestions
+        if st.session_state.chat_history[-1]["role"] == "assistant":
+            st.markdown("**Follow-up questions:**")
+            # Rotate through suggestions based on conversation length so they vary
+            offset = len(st.session_state.chat_history) // 2
+            shown_followups = [
+                FOLLOWUP_SUGGESTIONS[(offset + i) % len(FOLLOWUP_SUGGESTIONS)]
+                for i in range(3)
+            ]
+            sug_cols = st.columns(3)
+            for col, suggestion in zip(sug_cols, shown_followups):
+                with col:
+                    if st.button(suggestion, key=f"fu_{len(st.session_state.chat_history)}_{suggestion}", use_container_width=True):
+                        clicked_suggestion = suggestion
+
+# Handle input — from either suggestion click or chat input
+user_input = clicked_suggestion or st.chat_input("Ask anything about the pipeline...")
+
+if user_input:
+    st.session_state.chat_history.append({"role": "user", "content": user_input})
+
+    # Render the just-asked question immediately so it doesn't pop in after the answer.
+    with st.chat_message("user", avatar="🧑‍💼"):
+        st.markdown(user_input)
+
+    with st.chat_message("assistant", avatar="🤖"):
+        with st.spinner("Searching knowledge base..."):
+            retrieval = retrieve_context(user_input)
+
+        if retrieval["status"] == "empty":
+            answer = "The knowledge base is empty. Click **Rebuild knowledge base index** above to get started."
+            st.markdown(answer)
+            sources, top_score = [], None
+        elif retrieval["status"] == "no_match" or not retrieval["sources"]:
+            answer = "I don't have any records that match that question."
+            st.markdown(answer)
+            sources, top_score = [], None
+        else:
+            # Stream the answer token-by-token, then show the grounding evidence.
+            answer = st.write_stream(stream_answer(user_input, retrieval["context"]))
+            sources, top_score = retrieval["sources"], retrieval["top_score"]
+            render_grounding_badge(top_score)
+            render_sources(sources)
+
+    st.session_state.chat_history.append({
+        "role": "assistant",
+        "content": answer,
+        "sources": sources,
+        "top_score": top_score,
+    })
+    st.rerun()
+    
     # ----- Footer -----
 
 st.divider()

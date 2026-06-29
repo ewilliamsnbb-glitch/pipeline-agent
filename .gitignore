@@ -17,3 +17,4 @@ data/dead_letter/
 data/incidents/
 data/reports/
 .env
+PIPELINE_HANDOFF.md
