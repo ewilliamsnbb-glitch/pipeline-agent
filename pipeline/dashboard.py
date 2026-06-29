@@ -4,11 +4,16 @@ Reads from the FastAPI serving layer — never the file system directly.
 This is what a non-technical stakeholder would see.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 from datetime import datetime
 import requests
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
+from pipeline.rag import index_documents, query_knowledge_base
 
 API_BASE = "http://127.0.0.1:8000"
 
@@ -188,3 +193,47 @@ else:
                     st.markdown(f"> {explanation}")
                     st.markdown("")
 
+
+# ----- RAG Knowledge Base -----
+
+st.subheader("Ask the pipeline")
+st.caption(
+    "Ask any question about historical pipeline runs, quality issues, or data anomalies. "
+    "Answers are grounded in actual quality reports and incident records."
+)
+
+col_index, col_count = st.columns([2, 1])
+
+with col_index:
+    if st.button("Rebuild knowledge base index"):
+        with st.spinner("Indexing reports and incidents..."):
+            n = index_documents(force_reindex=True)
+        st.success(f"Indexed {n} document(s) into the knowledge base.")
+
+with col_count:
+    try:
+        from pipeline.rag import _get_chroma_collection
+        count = _get_chroma_collection().count()
+        st.metric("Documents indexed", count)
+    except Exception:
+        st.metric("Documents indexed", 0)
+
+question = st.text_input(
+    "Your question",
+    placeholder="e.g. Have there been any temperature anomalies? What columns have had quality issues?"
+)
+
+if question:
+    with st.spinner("Searching knowledge base and generating answer..."):
+        answer = query_knowledge_base(question)
+    st.markdown("**Answer:**")
+    st.info(answer)
+
+    # ----- Footer -----
+
+st.divider()
+st.caption(
+    f"Dashboard refreshed at {datetime.now().strftime('%H:%M:%S')}. "
+    f"Source file: `{data['source_file']}`. "
+    "Data fetched from the FastAPI serving layer — not from disk directly."
+)
