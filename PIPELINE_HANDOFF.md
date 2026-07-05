@@ -158,22 +158,22 @@ Test fixtures (`_make_clean_silver_file`, `_poison_silver_file`) write controlle
 
 ## Known technical debt
 
-### 1. Pandas, not Polars
-The pipeline uses pandas everywhere. Eric has decided to migrate to Polars for handling larger datasets (3GB+). The architectural mental model:
+### 1. ~~Pandas, not Polars~~ — DONE (Session 14)
+The pipeline core is now Polars: `eda.py` (all six primitives), `assets.py` (all four medallion assets), `agent.py` (`diagnose_anomaly` / `build_diagnosis_context`), `analyse.py`, and the test fixtures. The mental model that motivated the switch:
 - pandas loads everything into RAM at once
 - Polars uses lazy evaluation in chunks
 - DuckDB streams from disk via SQL queries
 
-For the pipeline's six EDA primitives (median, IQR, correlations) — which need to see the whole dataset to compute exact statistics — chunking pandas would require rewriting the primitives with running statistics. Polars handles this natively. Recommended migration approach:
+**Deliberately left on pandas:** `api.py` and `dashboard.py` — they only deserialise the small, already-promoted gold Parquet for a JSON response / table display, so Polars buys nothing there and touching them risked the RAG layer. Hence pandas stays in `pyproject.toml`.
 
-1. `uv add polars` (keep pandas temporarily)
-2. Rewrite `eda.py` primitives file by file, running tests after each function
-3. Update `assets.py` ingestion and silver cleaning
-4. Fix `diagnose_anomaly()` — Polars has no positional `.iloc`, needs an explicit row index column added via `pl.Series.arange`
-5. Update test fixtures
-6. Once green: `uv remove pandas`
+**Migration decisions worth remembering:**
+- Polars has no persistent row index. A synthetic `_row_id` column (`df.with_row_index("_row_id")`) is added in `quality_gate` right after loading silver, threaded through the clean/quarantine split, and used by `diagnose_anomaly()` to re-locate a quarantined row inside the full DataFrame (`df.filter(pl.col("_row_id") == row_index)`). It is stripped before `run_analysis()` so it never pollutes reports, and excluded from the LLM diagnosis prompt.
+- `.skew(bias=False)` is required to match pandas' default (bias-corrected sample skew); Polars defaults to population skew.
+- Polars' `.corr()` has no `method="spearman"`, so `correlation_report` computes Pearson via `np.corrcoef` on the pairwise-non-null overlap and Spearman via `np.corrcoef` on `.rank()`ed columns. Verified numerically identical to the pandas output.
+- `value_counts(sort=True)` — Polars does not sort by count by default; pandas does.
+- Dtype strings in reports changed (`Float64`/`String` vs `float64`/`object`) — visible in stored quality-report JSON and RAG-indexed text, harmless.
 
-Polars syntax differences: `is_null()` not `isnull()`, `fill_null()` not `fillna()`, `group_by()` not `groupby()`, stricter type system raises on bad casts.
+**Session 14 also fixed a latent bug:** `tests/test_pipeline_integration.py` had been accidentally overwritten with `definitions.py`'s content back in Session 10 (confirmed in git history — the real tests were never committed). The three integration tests were recreated against the pandas baseline first, verified green, then used as the regression guard for the migration.
 
 ### 2. Old README
 The current README does not yet mention the RAG layer. Needs a section like:
@@ -197,10 +197,19 @@ The project runs locally. The agreed next-phase priority after Polars is AWS dep
 Discussed but deliberately postponed. The single-agent pattern in `agent.py` and the single-retrieval pattern in `rag.py` haven't yet hit a problem LangGraph would solve. Revisit when a real multi-step agent workflow is needed.
 
 ### 6. RAG quality roadmap (next, in order)
-Two Tier-1 retrieval upgrades are done (chunking + BGE — see the RAG layer section). The agreed next steps:
-1. **Eval harness** — ~15 questions, each tagged with the report/chunk that *should* be retrieved; measure hit-rate@k before/after each change. Without it, every "improvement" is vibes. Do this **before** the re-ranker so the gain is measured.
-2. **Cross-encoder re-ranker** — two-stage retrieval: pull top-20 with the BGE bi-encoder, re-rank with `cross-encoder/ms-marco-MiniLM-L-6-v2`, keep top-6. The bi-encoder embeds query and chunk separately; the cross-encoder reads them together, so relevance is far more accurate. The showcase upgrade.
+Two Tier-1 retrieval upgrades are done (chunking + BGE — see the RAG layer section), and a retrieval eval harness now exists at `eval/rag_eval.py` (run with `uv run python eval/rag_eval.py`; no API key needed — retrieval only). It scores hit-rate@1/3/6 + MRR over a 15-question gold set plus off-topic controls.
+
+**Current baseline (Session 13):** hit-rate@1 = **100%**, MRR = **1.000**, both off-topic controls below the 0.5 badge cut. The agreed next steps:
+
+1. **Harden the eval harness first — it's saturated.** A perfect score means it can't yet measure the re-ranker's benefit (it'll show 100% → 100%). An eval everything passes isn't measuring anything. To give it discriminating power:
+   - **Chunk-level gold** — expect a specific `section` (`outlier`, `diagnosis`, …), not just a filename, so "right file, wrong finding" counts as a miss. The gold set in `rag_eval.py` is currently filename-level and lenient (many questions accept "either incident").
+   - **Adversarial near-misses** — questions where two chunks compete, so *ranking order* actually matters.
+   - **More data** — as pipeline runs accumulate reports, distractors grow and the task gets genuinely harder.
+   - Caveat already in the file: the gold set is coupled to the current `data/` filenames (gitignored, machine-specific). The robust long-term fix is a *frozen eval fixture* — a small fixed set of report JSONs committed under `eval/` so the harness is reproducible across machines and runs.
+2. **Cross-encoder re-ranker** — two-stage retrieval: pull top-20 with the BGE bi-encoder, re-rank with `cross-encoder/ms-marco-MiniLM-L-6-v2`, keep top-6. The bi-encoder embeds query and chunk separately; the cross-encoder reads them together, so relevance is far more accurate. The showcase upgrade — but only build it *after* the harness can prove it helps.
 3. Lower-priority: metadata filtering by `type` (`where={"type": ...}`), inline `[filename]` citations in the prompt, HyDE/query expansion.
+
+**Mental model carried forward:** an eval is only as useful as its hardest case. You build it to *fail* on the current system in the places you want to improve — then a passing score means something.
 
 ---
 

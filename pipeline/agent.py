@@ -1,4 +1,4 @@
-import pandas as pd
+import polars as pl
 import json
 import os
 
@@ -251,7 +251,7 @@ Rules:
 # ---------------------------------------------------------------------------
 
 def build_diagnosis_context(
-    df: "pd.DataFrame",
+    df: "pl.DataFrame",
     analysis: DatasetAnalysis,
     column_name: str,
     row_index: int,
@@ -261,7 +261,8 @@ def build_diagnosis_context(
     """
     lines: list[str] = []
 
-    value = df.loc[row_index, column_name]
+    row = df.filter(pl.col("_row_id") == row_index).row(0, named=True)
+    value = row[column_name]
     lines.append(f"Anomalous value: {column_name}[row {row_index}] = {value}")
     lines.append("")
 
@@ -298,9 +299,8 @@ def build_diagnosis_context(
 
     # Full row snapshot — all other columns in this row
     lines.append("=== Other values in this row ===")
-    row = df.loc[row_index]
     for col in df.columns:
-        if col != column_name:
+        if col not in (column_name, "_row_id"):
             lines.append(f"  {col}: {row[col]}")
     lines.append("")
 
@@ -312,7 +312,7 @@ def build_diagnosis_context(
 # ---------------------------------------------------------------------------
 
 def diagnose_anomaly(
-    df: "pd.DataFrame",
+    df: "pl.DataFrame",
     analysis: DatasetAnalysis,
     column_name: str,
     row_index: int,
@@ -322,14 +322,15 @@ def diagnose_anomaly(
 
     Parameters
     ----------
-    df : pd.DataFrame
-        The original DataFrame.
+    df : pl.DataFrame
+        The original DataFrame. Must carry a '_row_id' column (added via
+        with_row_index) since Polars has no persistent row index of its own.
     analysis : DatasetAnalysis
         The pre-computed analysis for this DataFrame.
     column_name : str
         The column containing the anomalous value.
     row_index : int
-        The row index of the anomalous value.
+        The '_row_id' value of the anomalous row.
 
     Returns
     -------
@@ -345,7 +346,8 @@ def diagnose_anomaly(
     # Validate inputs
     if column_name not in df.columns:
         raise ValueError(f"Column '{column_name}' not found in DataFrame.")
-    if row_index not in df.index:
+    matching_rows = df.filter(pl.col("_row_id") == row_index)
+    if matching_rows.height == 0:
         raise ValueError(f"Row index {row_index} not found in DataFrame.")
 
     client = Groq(api_key=api_key)
@@ -382,7 +384,7 @@ def diagnose_anomaly(
         diagnosis = Diagnosis(
             column=column_name,
             row_index=row_index,
-            value=float(df.loc[row_index, column_name]),
+            value=float(matching_rows[column_name][0]),
             explanation=parsed["explanation"],
             likely_cause=parsed["likely_cause"],
             supporting_evidence=[

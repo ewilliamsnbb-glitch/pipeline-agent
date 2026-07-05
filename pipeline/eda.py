@@ -1,4 +1,6 @@
-import pandas as pd
+import polars as pl
+import polars.selectors as cs
+import numpy as np
 import math
 
 from itertools import combinations
@@ -21,7 +23,7 @@ from pipeline.models import (
     ValueCount,
 )
 
-def profile_schema(df: pd.DataFrame) -> SchemaProfile:
+def profile_schema(df: pl.DataFrame) -> SchemaProfile:
     """
     Return structured metadata describing a DataFrame's schema.
 
@@ -29,13 +31,13 @@ def profile_schema(df: pd.DataFrame) -> SchemaProfile:
     percentage, and number of unique values. Plus overall row and
     column counts.
     """
-    n_rows = len(df)
+    n_rows = df.height
     columns: list[ColumnProfile] = []
 
     for col_name in df.columns:
         series = df[col_name]
-        null_count = int(series.isna().sum())
-        non_null_count = int(series.notna().sum())
+        null_count = series.null_count()
+        non_null_count = n_rows - null_count
         null_pct = round(100 * null_count / n_rows, 2) if n_rows > 0 else 0.0
 
         columns.append(
@@ -45,7 +47,7 @@ def profile_schema(df: pd.DataFrame) -> SchemaProfile:
                 non_null_count=non_null_count,
                 null_count=null_count,
                 null_pct=null_pct,
-                n_unique=int(series.nunique(dropna=True)),
+                n_unique=series.drop_nulls().n_unique(),
             )
         )
 
@@ -55,7 +57,7 @@ def profile_schema(df: pd.DataFrame) -> SchemaProfile:
         columns=columns,
     )
 
-def numeric_summary(df: pd.DataFrame) -> NumericSummary:
+def numeric_summary(df: pl.DataFrame) -> NumericSummary:
     """
     Compute summary statistics for each numeric column in the DataFrame.
 
@@ -64,11 +66,11 @@ def numeric_summary(df: pd.DataFrame) -> NumericSummary:
     Non-numeric columns are silently skipped. Columns with zero
     non-null values are also skipped (no meaningful statistics).
     """
-    numeric_df = df.select_dtypes(include="number")
+    numeric_df = df.select(cs.numeric())
 
     columns: list[NumericColumnSummary] = []
     for col_name in numeric_df.columns:
-        non_null = numeric_df[col_name].dropna()
+        non_null = numeric_df[col_name].drop_nulls()
 
         if len(non_null) == 0:
             continue  # nothing to summarise
@@ -76,7 +78,7 @@ def numeric_summary(df: pd.DataFrame) -> NumericSummary:
         columns.append(
             NumericColumnSummary(
                 name=str(col_name),
-                count=int(len(non_null)),
+                count=len(non_null),
                 mean=float(non_null.mean()),
                 median=float(non_null.median()),
                 std=float(non_null.std()) if len(non_null) >= 2 else float("nan"),
@@ -84,14 +86,15 @@ def numeric_summary(df: pd.DataFrame) -> NumericSummary:
                 q1=float(non_null.quantile(0.25)),
                 q3=float(non_null.quantile(0.75)),
                 max=float(non_null.max()),
-                skew=float(non_null.skew()) if len(non_null) >= 3 else float("nan"),
+                # bias=False matches pandas' default (bias-corrected sample skew)
+                skew=float(non_null.skew(bias=False)) if len(non_null) >= 3 else float("nan"),
             )
         )
 
     return NumericSummary(columns=columns)
 
 
-def categorical_summary(df: pd.DataFrame, top_n: int = 5) -> CategoricalSummary:
+def categorical_summary(df: pl.DataFrame, top_n: int = 5) -> CategoricalSummary:
     """
     Compute summary statistics for each non-numeric column in the DataFrame.
 
@@ -100,17 +103,18 @@ def categorical_summary(df: pd.DataFrame, top_n: int = 5) -> CategoricalSummary:
     with their counts and percentages, and Shannon entropy in bits.
     Numeric columns are silently skipped.
     """
-    cat_df = df.select_dtypes(exclude="number")
+    cat_df = df.select(~cs.numeric())
 
     columns: list[CategoricalColumnSummary] = []
     for col_name in cat_df.columns:
-        non_null = cat_df[col_name].dropna()
-        total = int(len(non_null))
+        non_null = cat_df[col_name].drop_nulls()
+        total = len(non_null)
 
         if total == 0:
             continue  # nothing to summarise
 
-        counts = non_null.value_counts()  # Series of value -> frequency, sorted descending
+        counts = non_null.value_counts(sort=True)  # DataFrame of value -> count, sorted descending
+        value_col, count_col = counts.columns
 
         # Top N most common values, with counts and percentages
         top_values = [
@@ -119,23 +123,24 @@ def categorical_summary(df: pd.DataFrame, top_n: int = 5) -> CategoricalSummary:
                 count=int(count),
                 pct=round(100 * count / total, 2),
             )
-            for value, count in counts.head(top_n).items()
+            for value, count in counts.head(top_n).iter_rows()
         ]
 
         # Mode = the first entry in counts (highest frequency)
-        mode_value = str(counts.index[0])
-        mode_count = int(counts.iloc[0])
+        first_value, first_count = counts.row(0)
+        mode_value = str(first_value)
+        mode_count = int(first_count)
         mode_pct = round(100 * mode_count / total, 2)
 
         # Shannon entropy in bits: -sum(p_i * log2(p_i))
-        probabilities = [count / total for count in counts]
+        probabilities = [count / total for count in counts[count_col]]
         entropy = -sum(p * math.log2(p) for p in probabilities if p > 0)
 
         columns.append(
             CategoricalColumnSummary(
                 name=str(col_name),
                 count=total,
-                n_unique=int(non_null.nunique()),
+                n_unique=non_null.n_unique(),
                 mode=mode_value,
                 mode_count=mode_count,
                 mode_pct=mode_pct,
@@ -147,7 +152,7 @@ def categorical_summary(df: pd.DataFrame, top_n: int = 5) -> CategoricalSummary:
     return CategoricalSummary(columns=columns)
 
 
-def detect_outliers(df: pd.DataFrame, iqr_factor: float = 1.5) -> OutlierReport:
+def detect_outliers(df: pl.DataFrame, iqr_factor: float = 1.5) -> OutlierReport:
     """
     Detect outliers in numeric columns using the IQR (Tukey) rule.
 
@@ -158,37 +163,35 @@ def detect_outliers(df: pd.DataFrame, iqr_factor: float = 1.5) -> OutlierReport:
 
     Columns with fewer than 4 non-null values are skipped — quartiles
     aren't meaningful on tiny samples.
+
+    row_index reflects each column's own position among its non-null
+    values (Polars has no persistent row index) — it's descriptive only,
+    used for LLM narrative context, never used to re-look-up a row.
     """
-    numeric_df = df.select_dtypes(include="number")
+    numeric_df = df.select(cs.numeric())
 
     columns: list[OutlierColumnReport] = []
     for col_name in numeric_df.columns:
         series = numeric_df[col_name]
-        non_null = series.dropna()
+        non_null_df = series.drop_nulls().to_frame().with_row_index("_pos")
 
-        if len(non_null) < 4:
+        if non_null_df.height < 4:
             continue
 
-        q1 = float(non_null.quantile(0.25))
-        q3 = float(non_null.quantile(0.75))
+        q1 = float(non_null_df[col_name].quantile(0.25))
+        q3 = float(non_null_df[col_name].quantile(0.75))
         iqr = q3 - q1
         lower_bound = q1 - iqr_factor * iqr
         upper_bound = q3 + iqr_factor * iqr
 
-        # Pandas comparisons return False for NaN, so NaNs are naturally
-        # excluded from both masks below — no need for an explicit dropna
-        low_mask = series < lower_bound
-        high_mask = series > upper_bound
+        low_rows = non_null_df.filter(pl.col(col_name) < lower_bound)
+        high_rows = non_null_df.filter(pl.col(col_name) > upper_bound)
 
         outliers: list[Outlier] = []
-        for idx, value in series[low_mask].items():
-            outliers.append(
-                Outlier(row_index=int(idx), value=float(value), side="low")
-            )
-        for idx, value in series[high_mask].items():
-            outliers.append(
-                Outlier(row_index=int(idx), value=float(value), side="high")
-            )
+        for pos, value in low_rows.iter_rows():
+            outliers.append(Outlier(row_index=int(pos), value=float(value), side="low"))
+        for pos, value in high_rows.iter_rows():
+            outliers.append(Outlier(row_index=int(pos), value=float(value), side="high"))
 
         columns.append(
             OutlierColumnReport(
@@ -197,14 +200,18 @@ def detect_outliers(df: pd.DataFrame, iqr_factor: float = 1.5) -> OutlierReport:
                 upper_bound=upper_bound,
                 outliers=outliers,
                 outlier_count=len(outliers),
-                outlier_pct=round(100 * len(outliers) / len(non_null), 2),
+                outlier_pct=round(100 * len(outliers) / non_null_df.height, 2),
             )
         )
 
     return OutlierReport(columns=columns)
 
 
-def correlation_report(df: pd.DataFrame, min_rows: int = 5) -> CorrelationReport:
+def _pearson(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def correlation_report(df: pl.DataFrame, min_rows: int = 5) -> CorrelationReport:
     """
     Compute Pearson and Spearman correlations for all pairs of numeric columns.
 
@@ -212,24 +219,29 @@ def correlation_report(df: pd.DataFrame, min_rows: int = 5) -> CorrelationReport
     so the strongest relationships appear first. Pairs involving columns
     with insufficient non-null overlap (fewer than min_rows) are skipped.
     """
-    numeric_df = df.select_dtypes(include="number")
+    numeric_df = df.select(cs.numeric())
     col_names = list(numeric_df.columns)
-
-    pearson_matrix = numeric_df.corr(method="pearson")
-    spearman_matrix = numeric_df.corr(method="spearman")
 
     pairs: list[ColumnCorrelation] = []
     for col_a, col_b in combinations(col_names, 2):
-        # Check sufficient overlap (both non-null in same row)
-        overlap = numeric_df[[col_a, col_b]].dropna()
-        if len(overlap) < min_rows:
+        # Pairwise-drop nulls, same semantics as pandas' pairwise .corr()
+        overlap = numeric_df.select([col_a, col_b]).drop_nulls()
+        if overlap.height < min_rows:
             continue
 
-        pearson = float(pearson_matrix.loc[col_a, col_b])
-        spearman = float(spearman_matrix.loc[col_a, col_b])
+        a = overlap[col_a].to_numpy()
+        b = overlap[col_b].to_numpy()
 
-        # Skip if either value is NaN (can happen with zero-variance columns)
-        if not (pearson == pearson and spearman == spearman):
+        # Zero-variance columns make correlation undefined (matches pandas NaN-skip)
+        if np.std(a) == 0 or np.std(b) == 0:
+            continue
+
+        pearson = _pearson(a, b)
+        rank_a = overlap[col_a].rank().to_numpy()
+        rank_b = overlap[col_b].rank().to_numpy()
+        spearman = _pearson(rank_a, rank_b)
+
+        if not (pearson == pearson and spearman == spearman):  # NaN check
             continue
 
         pairs.append(
@@ -246,7 +258,7 @@ def correlation_report(df: pd.DataFrame, min_rows: int = 5) -> CorrelationReport
     return CorrelationReport(pairs=pairs)
 
 
-def missingness_report(df: pd.DataFrame) -> MissingnessReport:
+def missingness_report(df: pl.DataFrame) -> MissingnessReport:
     """
     Analyse null patterns across the DataFrame.
 
@@ -257,17 +269,13 @@ def missingness_report(df: pd.DataFrame) -> MissingnessReport:
     null-indicator vectors (1 where null, 0 where not null) — a
     high value means the two columns tend to be missing together.
     """
-    total_rows = len(df)
+    total_rows = df.height
 
-    # Build null-indicator DataFrame: True/1 where null, False/0 where not
-    null_indicators = df.isnull().astype(int)
-
-    # Only columns that actually have nulls
-    null_counts = df.isnull().sum()
+    null_counts = {col: df[col].null_count() for col in df.columns}
     columns_with_nulls = [
         ColumnMissingness(
             name=str(col),
-            null_count=int(null_counts[col]),
+            null_count=null_counts[col],
             null_pct=round(100 * null_counts[col] / total_rows, 2),
         )
         for col in df.columns
@@ -279,18 +287,17 @@ def missingness_report(df: pd.DataFrame) -> MissingnessReport:
     pair_correlations: list[ColumnPairMissingness] = []
 
     for col_a, col_b in combinations(null_col_names, 2):
-        indicator_a = null_indicators[col_a]
-        indicator_b = null_indicators[col_b]
+        indicator_a = df[col_a].is_null().cast(pl.Int8).to_numpy()
+        indicator_b = df[col_b].is_null().cast(pl.Int8).to_numpy()
 
-        both_null = int((indicator_a & indicator_b).sum())
+        both_null = int(((indicator_a == 1) & (indicator_b == 1)).sum())
         both_null_pct = round(100 * both_null / total_rows, 2)
 
-        # Pearson on the indicator vectors
-        # If either column is all-null or all-non-null, std=0 → correlation undefined
-        if indicator_a.std() == 0 or indicator_b.std() == 0:
+        # If either column is all-null or all-non-null, std=0 -> correlation undefined
+        if np.std(indicator_a) == 0 or np.std(indicator_b) == 0:
             null_corr = 0.0
         else:
-            null_corr = round(float(indicator_a.corr(indicator_b)), 4)
+            null_corr = round(_pearson(indicator_a, indicator_b), 4)
 
         pair_correlations.append(
             ColumnPairMissingness(

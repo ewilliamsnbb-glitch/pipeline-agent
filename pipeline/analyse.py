@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-import pandas as pd
+import polars as pl
 
 from pipeline.eda import (
     categorical_summary,
@@ -13,14 +13,14 @@ from pipeline.eda import (
 from pipeline.models import DatasetAnalysis
 
 
-def run_analysis(df: pd.DataFrame, dataset_name: str = "dataset") -> DatasetAnalysis:
+def run_analysis(df: pl.DataFrame, dataset_name: str = "dataset") -> DatasetAnalysis:
     """
     Run all EDA primitives on a DataFrame and return a single
     DatasetAnalysis object containing the complete picture.
 
     Parameters
     ----------
-    df : pd.DataFrame
+    df : pl.DataFrame
         The DataFrame to analyse.
     dataset_name : str
         A human-readable name for the dataset, used in agent prompts

@@ -1,4 +1,4 @@
-import pandas as pd
+import polars as pl
 import requests
 from datetime import datetime
 from pathlib import Path
@@ -52,7 +52,7 @@ def fetch_city_weather(city: str, coords: dict) -> dict:
 
 
 @asset
-def raw_weather(context: AssetExecutionContext) -> pd.DataFrame:
+def raw_weather(context: AssetExecutionContext) -> pl.DataFrame:
     """
     Fetches current weather for all cities and writes raw data
     to a timestamped Parquet file in the bronze layer.
@@ -65,35 +65,32 @@ def raw_weather(context: AssetExecutionContext) -> pd.DataFrame:
         records.append(record)
         context.log.info(f"Fetched: {city} — {record['temperature_c']}°C")
 
-    df = pd.DataFrame(records)
+    df = pl.DataFrame(records)
 
     # Write to bronze layer with timestamp
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_path = BRONZE_DIR / f"weather_{timestamp}.parquet"
-    df.to_parquet(output_path, index=False)
+    df.write_parquet(output_path)
 
     context.log.info(f"Bronze file written: {output_path}")
-    context.log.info(f"Shape: {df.shape[0]} rows × {df.shape[1]} columns")
+    context.log.info(f"Shape: {df.height} rows × {df.width} columns")
 
     return df
 
 
-from dagster import asset, AssetExecutionContext, AssetIn
-import numpy as np
-
 SILVER_DIR = Path("data/silver")
 
 EXPECTED_COLUMNS = {
-    "city":          "string",
-    "temperature_c": "float64",
-    "windspeed_kmh": "float64",
-    "weathercode":   "int64",
-    "is_day":        "int64",
-    "fetch_time":    "string",
+    "city":          pl.Utf8,
+    "temperature_c": pl.Float64,
+    "windspeed_kmh": pl.Float64,
+    "weathercode":   pl.Int64,
+    "is_day":        pl.Int64,
+    "fetch_time":    pl.Utf8,
 }
 
 
-def _load_latest_bronze() -> pd.DataFrame:
+def _load_latest_bronze() -> tuple[pl.DataFrame, str]:
     """
     Reads the most recently written bronze Parquet file.
     Raises if no bronze files exist.
@@ -103,10 +100,10 @@ def _load_latest_bronze() -> pd.DataFrame:
         raise FileNotFoundError(
             "No bronze files found. Run raw_weather first."
         )
-    return pd.read_parquet(files[-1]), files[-1].name
+    return pl.read_parquet(files[-1]), files[-1].name
 
 
-def _validate_columns(df: pd.DataFrame) -> None:
+def _validate_columns(df: pl.DataFrame) -> None:
     """
     Checks that all expected columns are present.
     Raises immediately if any are missing — this is a structural problem.
@@ -118,43 +115,39 @@ def _validate_columns(df: pd.DataFrame) -> None:
         )
 
 
-def _cast_types(df: pd.DataFrame) -> pd.DataFrame:
+def _cast_types(df: pl.DataFrame) -> pl.DataFrame:
     """
     Explicitly casts each column to its expected type.
     If a cast fails, the error surfaces here — not silently downstream.
     """
-    df = df.copy()
-    for col, dtype in EXPECTED_COLUMNS.items():
-        try:
-            df[col] = df[col].astype(dtype)
-        except Exception as e:
-            raise ValueError(
-                f"Failed to cast column '{col}' to {dtype}: {e}"
-            )
-    return df
+    try:
+        return df.with_columns(
+            [pl.col(col).cast(dtype) for col, dtype in EXPECTED_COLUMNS.items()]
+        )
+    except Exception as e:
+        raise ValueError(f"Failed to cast columns to expected types: {e}")
 
 
-def _handle_nulls(df: pd.DataFrame, context: AssetExecutionContext) -> pd.DataFrame:
+def _handle_nulls(df: pl.DataFrame, context: AssetExecutionContext) -> pl.DataFrame:
     """
     Checks for nulls in numeric columns.
     Logs a warning for each, fills with column median.
     In Session 5 we will quarantine these rows instead.
     """
     numeric_cols = ["temperature_c", "windspeed_kmh", "weathercode", "is_day"]
-    df = df.copy()
     for col in numeric_cols:
-        null_count = df[col].isna().sum()
+        null_count = df[col].null_count()
         if null_count > 0:
             median_val = df[col].median()
             context.log.warning(
                 f"Column '{col}' has {null_count} null(s) — filling with median ({median_val})"
             )
-            df[col] = df[col].fillna(median_val)
+            df = df.with_columns(pl.col(col).fill_null(median_val))
     return df
 
 
 @asset(deps=[raw_weather])
-def silver_weather(context: AssetExecutionContext) -> pd.DataFrame:
+def silver_weather(context: AssetExecutionContext) -> pl.DataFrame:
     """
     Reads the latest bronze file, validates structure, casts types,
     handles nulls, and writes a clean Parquet file to the silver layer.
@@ -163,7 +156,7 @@ def silver_weather(context: AssetExecutionContext) -> pd.DataFrame:
 
     # Load
     df, source_filename = _load_latest_bronze()
-    context.log.info(f"Loaded bronze file: {source_filename} — {df.shape[0]} rows")
+    context.log.info(f"Loaded bronze file: {source_filename} — {df.height} rows")
 
     # Validate structure
     _validate_columns(df)
@@ -177,22 +170,20 @@ def silver_weather(context: AssetExecutionContext) -> pd.DataFrame:
     df = _handle_nulls(df, context)
 
     # Add a provenance column — where did this silver row come from?
-    df["source_file"] = source_filename
+    df = df.with_columns(pl.lit(source_filename).alias("source_file"))
 
     # Write to silver layer
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_path = SILVER_DIR / f"weather_{timestamp}.parquet"
-    df.to_parquet(output_path, index=False)
+    df.write_parquet(output_path)
 
     context.log.info(f"Silver file written: {output_path}")
-    context.log.info(f"Final shape: {df.shape[0]} rows × {df.shape[1]} columns")
+    context.log.info(f"Final shape: {df.height} rows × {df.width} columns")
 
     return df
 
-import json
 from pipeline.analyse import run_analysis
 
-GOLD_DIR = Path("data/gold")
 REPORTS_DIR = Path("data/reports")
 REPORTS_DIR.mkdir(exist_ok=True)
 
@@ -202,45 +193,13 @@ QUALITY_THRESHOLDS = {
     "min_row_count":       3,   # fail if fewer than 3 cities returned
 }
 
-
-def _check_quality(analysis, context: AssetExecutionContext) -> list[str]:
-    """
-    Applies threshold policy to a DatasetAnalysis object.
-    Returns a list of failure reasons. Empty list means pass.
-    """
-    failures = []
-
-    # Check row count
-    row_count = analysis.schema_profile.n_rows
-    if row_count < QUALITY_THRESHOLDS["min_row_count"]:
-        failures.append(
-            f"Row count too low: {row_count} < {QUALITY_THRESHOLDS['min_row_count']}"
-        )
-
-    # Check outliers
-    for col_outlier in analysis.outlier_report.columns:
-        if col_outlier.outlier_count > QUALITY_THRESHOLDS["max_outlier_count"]:
-            failures.append(
-                f"Outliers in '{col_outlier.name}': {col_outlier.outlier_count} exceed threshold of {QUALITY_THRESHOLDS['max_outlier_count']}"
-            )
-
-    # Check null rates
-    for col_profile in analysis.schema_profile.columns:
-        null_rate = col_profile.null_count / row_count if row_count > 0 else 0
-        if null_rate > QUALITY_THRESHOLDS["max_null_rate"]:
-            failures.append(
-                f"Null rate in '{col_profile.name}': {null_rate:.1%} exceeds threshold of {QUALITY_THRESHOLDS['max_null_rate']:.1%}"
-            )
-
-    return failures
-
 from pipeline.agent import run_agent, diagnose_anomaly
 
 
 def _diagnose_quarantined_rows(
-    full_df: pd.DataFrame,
+    full_df: pl.DataFrame,
     full_analysis,
-    quarantine_df: pd.DataFrame,
+    quarantine_df: pl.DataFrame,
     context: AssetExecutionContext,
 ) -> list[dict]:
     """
@@ -248,12 +207,13 @@ def _diagnose_quarantined_rows(
     Returns a list of dicts ready for serialisation into the incident report.
     """
     context.log.info(
-        f"Diagnosing {len(quarantine_df)} quarantined row(s) with LLM"
+        f"Diagnosing {quarantine_df.height} quarantined row(s) with LLM"
     )
 
     diagnoses = []
 
-    for idx, row in quarantine_df.iterrows():
+    for row in quarantine_df.iter_rows(named=True):
+        row_id = row["_row_id"]
         reason = row["_quarantine_reason"]
         # The reason looks like "temperature_c=450.0 fails validation"
         # Extract the column name (everything before the first '=')
@@ -270,10 +230,10 @@ def _diagnose_quarantined_rows(
                 df=full_df,
                 analysis=full_analysis,
                 column_name=col_name,
-                row_index=idx,
+                row_index=row_id,
             )
             diagnoses.append({
-                "row_index":         int(idx),
+                "row_index":         int(row_id),
                 "city":              row.get("city", "unknown"),
                 "column":            col_name,
                 "value":             row[col_name],
@@ -285,13 +245,11 @@ def _diagnose_quarantined_rows(
             )
         except Exception as e:
             context.log.error(
-                f"Diagnosis failed for row {idx}: {e}"
+                f"Diagnosis failed for row {row_id}: {e}"
             )
 
     return diagnoses
 
-
-INCIDENTS_DIR.mkdir(exist_ok=True)
 
 def _write_incident_report(
     analysis,
@@ -341,33 +299,30 @@ ROW_VALIDATION_RULES = {
 }
 
 
-def _validate_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def _validate_rows(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
     """
     Applies row-level validation rules to the silver DataFrame.
-    Returns (clean_df, quarantine_df).
-    Quarantine rows have an extra 'quarantine_reason' column.
+    Returns (clean_df, quarantine_df). Both retain the '_row_id' column
+    added by the caller so a quarantined row can be re-located later.
+    Quarantine rows have an extra '_quarantine_reason' column.
     """
     reasons = []
 
-    for idx, row in df.iterrows():
+    for row in df.iter_rows(named=True):
         row_reasons = []
         for col, rule in ROW_VALIDATION_RULES.items():
-            if col in row and pd.notna(row[col]):
-                if not rule(row[col]):
-                    row_reasons.append(
-                        f"{col}={row[col]} fails validation"
-                    )
-            elif col in row and pd.isna(row[col]):
+            value = row.get(col)
+            if value is not None:
+                if not rule(value):
+                    row_reasons.append(f"{col}={value} fails validation")
+            else:
                 row_reasons.append(f"{col} is null")
         reasons.append("; ".join(row_reasons) if row_reasons else None)
 
-    df = df.copy()
-    df["_quarantine_reason"] = reasons
+    df = df.with_columns(pl.Series("_quarantine_reason", reasons, dtype=pl.Utf8))
 
-    quarantine_df = df[df["_quarantine_reason"].notna()].copy()
-    clean_df = df[df["_quarantine_reason"].isna()].drop(
-        columns=["_quarantine_reason"]
-    )
+    quarantine_df = df.filter(pl.col("_quarantine_reason").is_not_null())
+    clean_df = df.filter(pl.col("_quarantine_reason").is_null()).drop("_quarantine_reason")
 
     return clean_df, quarantine_df
 
@@ -403,8 +358,6 @@ def _check_quality(analysis, row_count: int, context: AssetExecutionContext) -> 
     return failures
 
 
-REPORTS_DIR.mkdir(exist_ok=True)
-
 @asset(deps=[silver_weather])
 def quality_gate(context: AssetExecutionContext) -> None:
     """
@@ -420,36 +373,39 @@ def quality_gate(context: AssetExecutionContext) -> None:
     if not files:
         raise FileNotFoundError("No silver files found.")
     latest = files[-1]
-    df = pd.read_parquet(latest)
-    context.log.info(f"Loaded: {latest.name} — {df.shape[0]} rows")
+    df = pl.read_parquet(latest)
+    context.log.info(f"Loaded: {latest.name} — {df.height} rows")
 
-    # Row-level validation
-    df_for_validation = df.drop(columns=["source_file"], errors="ignore")
+    # Row-level validation. '_row_id' is a stable handle onto each physical
+    # row (Polars has no persistent index) so a quarantined row can be
+    # re-located inside full_df later for diagnosis.
+    df_for_validation = df.drop("source_file", strict=False).with_row_index("_row_id")
     clean_df, quarantine_df = _validate_rows(df_for_validation)
 
     context.log.info(
-        f"Row validation: {len(clean_df)} clean, {len(quarantine_df)} quarantined"
+        f"Row validation: {clean_df.height} clean, {quarantine_df.height} quarantined"
     )
 
-    # Run EDA analysis on the FULL silver dataset (before quarantine)
-    # This gives diagnose_anomaly() the statistical context it needs.
+    # Run EDA analysis on the FULL silver dataset (before quarantine).
+    # '_row_id' is dropped here — it's a synthetic handle, not real data,
+    # and shouldn't pollute schema/numeric/correlation reports.
     context.log.info("Running EDA analysis on full silver dataset")
-    full_analysis = run_analysis(df_for_validation, dataset_name="silver_weather_full")
+    full_analysis = run_analysis(df_for_validation.drop("_row_id"), dataset_name="silver_weather_full")
 
     # Diagnose each quarantined row using the LLM
     quarantine_diagnoses = []
-    if len(quarantine_df) > 0:
+    if quarantine_df.height > 0:
         quarantine_diagnoses = _diagnose_quarantined_rows(
             df_for_validation, full_analysis, quarantine_df, context
         )
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         dl_path = DEAD_LETTER_DIR / f"quarantine_{timestamp}.parquet"
-        quarantine_df.to_parquet(dl_path, index=False)
+        quarantine_df.write_parquet(dl_path)
         context.log.warning(
-            f"Quarantined {len(quarantine_df)} row(s) → {dl_path}"
+            f"Quarantined {quarantine_df.height} row(s) → {dl_path}"
         )
-        for _, row in quarantine_df.iterrows():
+        for row in quarantine_df.iter_rows(named=True):
             context.log.warning(
                 f"  {row.get('city', 'unknown')}: {row['_quarantine_reason']}"
             )
@@ -457,7 +413,8 @@ def quality_gate(context: AssetExecutionContext) -> None:
         context.log.info("No rows quarantined")
 
     # Re-run analysis on clean rows for the quality gate decision
-    analysis = run_analysis(clean_df, dataset_name="silver_weather") if len(clean_df) > 0 else full_analysis
+    clean_for_analysis = clean_df.drop("_row_id")
+    analysis = run_analysis(clean_for_analysis, dataset_name="silver_weather") if clean_df.height > 0 else full_analysis
 
     # Write quality report
     REPORTS_DIR.mkdir(exist_ok=True)
@@ -467,7 +424,7 @@ def quality_gate(context: AssetExecutionContext) -> None:
     context.log.info(f"Quality report written: {report_path}")
 
     # Dataset-level threshold check on clean rows
-    failures = _check_quality(analysis, len(clean_df), context)
+    failures = _check_quality(analysis, clean_df.height, context)
 
     if failures:
         failure_summary = "\n".join(f"  - {f}" for f in failures)
@@ -479,7 +436,7 @@ def quality_gate(context: AssetExecutionContext) -> None:
 
 
 @asset(deps=["quality_gate"])
-def gold_weather(context: AssetExecutionContext) -> pd.DataFrame:
+def gold_weather(context: AssetExecutionContext) -> pl.DataFrame:
     """
     Promotes clean silver data to the gold layer.
     Only runs if the quality gate passed.
@@ -492,56 +449,20 @@ def gold_weather(context: AssetExecutionContext) -> pd.DataFrame:
     if not files:
         raise FileNotFoundError("No silver files found for gold promotion.")
     latest = files[-1]
-    df = pd.read_parquet(latest).drop(columns=["source_file"], errors="ignore")
+    df = pl.read_parquet(latest).drop("source_file", strict=False)
 
     # Remove any quarantine column if present
-    df = df.drop(columns=["_quarantine_reason"], errors="ignore")
+    df = df.drop("_quarantine_reason", strict=False)
 
     # Add promotion timestamp
-    df["promoted_at"] = datetime.now().isoformat()
+    df = df.with_columns(pl.lit(datetime.now().isoformat()).alias("promoted_at"))
 
     # Write to gold layer
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_path = GOLD_DIR / f"weather_{timestamp}.parquet"
-    df.to_parquet(output_path, index=False)
+    df.write_parquet(output_path)
 
     context.log.info(f"Gold file written: {output_path}")
-    context.log.info(f"Promoted {df.shape[0]} rows to gold layer")
+    context.log.info(f"Promoted {df.height} rows to gold layer")
 
     return df
-
-    # Write quarantined rows to dead-letter queue
-    if len(quarantine_df) > 0:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        dl_path = DEAD_LETTER_DIR / f"quarantine_{timestamp}.parquet"
-        quarantine_df.to_parquet(dl_path, index=False)
-        context.log.warning(
-            f"Quarantined {len(quarantine_df)} row(s) → {dl_path}"
-        )
-        for _, row in quarantine_df.iterrows():
-            context.log.warning(
-                f"  {row.get('city', 'unknown')}: {row['_quarantine_reason']}"
-            )
-    else:
-        context.log.info("No rows quarantined")
-
-    # Run EDA analysis on clean rows only
-    context.log.info("Running EDA analysis on clean rows")
-    analysis = run_analysis(clean_df, dataset_name="silver_weather")
-
-    # Write quality report
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = REPORTS_DIR / f"quality_report_{timestamp}.json"
-    report_path.write_text(analysis.model_dump_json(indent=2))
-    context.log.info(f"Quality report written: {report_path}")
-
-    # Dataset-level threshold check on clean rows
-    failures = _check_quality(analysis, len(clean_df), context)
-
-    if failures:
-        failure_summary = "\n".join(f"  - {f}" for f in failures)
-        context.log.error(f"Quality gate FAILED:\n{failure_summary}")
-        _write_incident_report(analysis, failures, context)
-        raise ValueError(
-            f"Quality gate failed with {len(failures)} issue(s):\n{failure_summary}"
-        )

@@ -1,0 +1,23 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "dagster",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": ["run", "dagster", "dev"],
+      "port": 3000
+    },
+    {
+      "name": "api",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": ["run", "uvicorn", "pipeline.api:app", "--reload"],
+      "port": 8000
+    },
+    {
+      "name": "dashboard",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": ["run", "streamlit", "run", "pipeline/dashboard.py"],
+      "port": 8501
+    }
+  ]
+}
