@@ -10,6 +10,8 @@ from chromadb.utils import embedding_functions
 from groq import Groq
 from dotenv import dotenv_values
 
+from pipeline.datasets import DATASETS
+
 REPORTS_DIR = Path("data/reports")
 INCIDENTS_DIR = Path("data/incidents")
 CHROMA_DIR = Path("data/chroma")
@@ -50,6 +52,45 @@ def _get_chroma_collection():
     )
 
 
+def _normalise_dataset(raw) -> str:
+    """Map a report's dataset label onto a registered dataset slug.
+
+    Reports store their dataset under different keys and historical values
+    ('silver_weather', 'weather', 'earthquakes'). Matching against the
+    registered dataset names by substring collapses those onto one canonical
+    slug ('weather', 'earthquakes'), so chunks can be filtered by dataset.
+    Returns 'unknown' if nothing matches.
+    """
+    raw = (raw or "").lower()
+    for name in DATASETS:
+        if name in raw:
+            return name
+    return "unknown"
+
+
+def _infer_incident_dataset(report) -> str:
+    """Resolve an incident report's dataset slug.
+
+    New incidents carry an explicit 'dataset' field. Legacy incidents (written
+    before dataset-tagging) don't, so fall back to inferring it from the
+    quarantine diagnoses' entity column — e.g. a diagnosis keyed on 'city'
+    belongs to the weather dataset.
+    """
+    explicit = report.get("dataset")
+    if explicit:
+        return _normalise_dataset(explicit)
+
+    entity_to_dataset = {cfg.entity_column: name for name, cfg in DATASETS.items()}
+    for diag in report.get("quarantine_diagnoses", []):
+        entity_col = diag.get("entity_column")
+        if entity_col in entity_to_dataset:
+            return entity_to_dataset[entity_col]
+        # Pre-rename weather incidents stored the entity under a literal 'city' key.
+        if "city" in diag:
+            return "weather"
+    return "unknown"
+
+
 def _get_api_key():
     env_path = Path(__file__).parent.parent / ".env"
     env = dotenv_values(str(env_path))
@@ -71,6 +112,7 @@ def _get_api_key():
 def _quality_report_chunks(report, filename):
     schema = report.get("schema_profile", {})
     dataset = report.get("dataset_name", "unknown")
+    dataset_slug = _normalise_dataset(dataset)
     n_rows = schema.get("n_rows", report.get("n_rows", "unknown"))
     n_cols = schema.get("n_columns", report.get("n_columns", "unknown"))
 
@@ -107,15 +149,18 @@ def _quality_report_chunks(report, filename):
                 ),
             })
 
+    for chunk in chunks:
+        chunk["dataset"] = dataset_slug
     return chunks
 
 
 def _incident_report_chunks(report, filename):
     ts = report.get("timestamp", "unknown")
     failures = report.get("gate_failures", [])
+    dataset_slug = _infer_incident_dataset(report)
 
     summary = (
-        f"Incident report {filename} from {ts}. "
+        f"Incident report {filename} from {ts} for dataset '{dataset_slug}'. "
         "The quality gate blocked promotion to gold for this run. "
     )
     if failures:
@@ -144,7 +189,7 @@ def _incident_report_chunks(report, filename):
             "section": "diagnosis",
             "text": (
                 f"Incident report {filename} ({ts}): row-level diagnosis for "
-                f"city {diag.get('city', 'unknown')}. "
+                f"{diag.get('entity_column', 'entity')} {diag.get('entity', diag.get('city', 'unknown'))}. "
                 f"Column '{diag.get('column', '')}' had value {diag.get('value', '')}. "
                 f"Likely cause: {d.get('likely_cause', 'unknown')} "
                 f"({d.get('confidence', 'unknown')} confidence). "
@@ -152,6 +197,8 @@ def _incident_report_chunks(report, filename):
             ),
         })
 
+    for chunk in chunks:
+        chunk["dataset"] = dataset_slug
     return chunks
 
 
@@ -180,6 +227,7 @@ def index_documents(force_reindex=False):
                 "type": source_type,
                 "filename": filename,
                 "section": chunk["section"],
+                "dataset": chunk.get("dataset", "unknown"),
                 "indexed_at": indexed_at,
             })
 
@@ -202,12 +250,17 @@ def index_documents(force_reindex=False):
     return len(documents)
 
 
-def retrieve_context(question, n_results=6):
+def retrieve_context(question, n_results=6, dataset=None):
     """Retrieve the most relevant chunks for a question.
+
+    If ``dataset`` is given, retrieval is restricted to chunks tagged with that
+    dataset slug (e.g. "weather", "earthquakes"), so a query answers about one
+    dataset in isolation. Chunks indexed before dataset-tagging carry no dataset
+    metadata and are excluded by the filter — a forced reindex re-tags them.
 
     Returns a dict the dashboard can render directly:
       - status: "empty" | "no_match" | "ok"
-      - sources: list of {filename, type, score, text}, best match first
+      - sources: list of {filename, type, dataset, score, text}, best match first
       - context: the formatted context block to feed the LLM
       - top_score: similarity of the best match (0..1), or None
     """
@@ -216,10 +269,14 @@ def retrieve_context(question, n_results=6):
     if total_docs == 0:
         return {"status": "empty", "sources": [], "context": "", "top_score": None}
 
-    results = collection.query(
-        query_texts=[QUERY_INSTRUCTION + question],
-        n_results=min(n_results, total_docs),
-    )
+    query_kwargs = {
+        "query_texts": [QUERY_INSTRUCTION + question],
+        "n_results": min(n_results, total_docs),
+    }
+    if dataset:
+        query_kwargs["where"] = {"dataset": dataset}
+
+    results = collection.query(**query_kwargs)
     docs = results["documents"][0]
     metas = results["metadatas"][0]
     dists = results["distances"][0]
@@ -234,6 +291,7 @@ def retrieve_context(question, n_results=6):
             "filename": meta.get("filename", "unknown"),
             "type": meta.get("type", "unknown"),
             "section": meta.get("section", ""),
+            "dataset": meta.get("dataset", "unknown"),
             "score": score,
             "text": doc,
         })
@@ -281,14 +339,14 @@ def stream_answer(question, context):
             yield delta
 
 
-def query_knowledge_base(question, n_results=4):
+def query_knowledge_base(question, n_results=4, dataset=None):
     """Non-streaming convenience wrapper.
 
     Returns {answer, sources, top_score}. The dashboard uses the streaming
     path (retrieve_context + stream_answer) directly; this exists for any
     caller that just wants the finished answer plus its evidence.
     """
-    retrieval = retrieve_context(question, n_results)
+    retrieval = retrieve_context(question, n_results, dataset=dataset)
     if retrieval["status"] == "empty":
         return {"answer": "The knowledge base is empty. Build it first.", "sources": [], "top_score": None}
     if retrieval["status"] == "no_match" or not retrieval["sources"]:

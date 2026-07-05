@@ -1,9 +1,9 @@
 from dagster import Definitions, define_asset_job, ScheduleDefinition
-from pipeline.assets import raw_weather, silver_weather, quality_gate, gold_weather
+from pipeline.assets import raw_dataset, silver_dataset, quality_gate, gold_dataset
 
 pipeline_job = define_asset_job(
     name="full_pipeline_job",
-    selection=[raw_weather, silver_weather, quality_gate, gold_weather],
+    selection=[raw_dataset, silver_dataset, quality_gate, gold_dataset],
 )
 
 hourly_schedule = ScheduleDefinition(
@@ -13,7 +13,7 @@ hourly_schedule = ScheduleDefinition(
 )
 
 defs = Definitions(
-    assets=[raw_weather, silver_weather, quality_gate, gold_weather],
+    assets=[raw_dataset, silver_dataset, quality_gate, gold_dataset],
     jobs=[pipeline_job],
     schedules=[hourly_schedule],
 )

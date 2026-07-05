@@ -20,16 +20,18 @@ from pipeline.rag import (
     SIMILARITY_STRONG,
     SIMILARITY_LOOSE,
 )
+from pipeline.datasets import ACTIVE_DATASET
 
+DS = ACTIVE_DATASET
 API_BASE = "http://127.0.0.1:8000"
 
 st.set_page_config(
     page_title="Pipeline Agent Dashboard",
-    page_icon="🌦️",
+    page_icon=DS.icon,
     layout="wide",
 )
 
-st.title("Self-Healing Pipeline — Live Dashboard")
+st.title(f"{DS.icon} Self-Healing Pipeline — {DS.label}")
 st.caption("Real-time view of the data pipeline's state and output, served via FastAPI.")
 
 
@@ -86,32 +88,39 @@ col4.metric("Recent incidents", health["recent_incident_count"])
 
 st.subheader("Current gold dataset")
 df = pd.DataFrame(data["rows"])
-display_df = df[["city", "temperature_c", "windspeed_kmh", "weathercode", "is_day", "fetch_time"]]
+display_cols = [c for c in DS.display_columns if c in df.columns]
+display_df = df[display_cols] if display_cols else df
 st.dataframe(display_df, use_container_width=True, hide_index=True)
 
 
 # ----- Visualisations -----
 
 st.subheader("Visual snapshot")
-chart_col1, chart_col2 = st.columns(2)
 
-with chart_col1:
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.bar(df["city"], df["temperature_c"], color="#f59e0b")
-    ax.set_ylabel("Temperature (°C)")
-    ax.set_title("Temperature by city")
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    st.pyplot(fig)
+# Bar-chart the dataset's headline numeric columns against its entity column.
+# For large datasets, show only the highest-magnitude rows so the chart stays legible.
+CHART_COLOURS = ["#f59e0b", "#3b82f6", "#10b981", "#ef4444"]
+chart_cols = [c for c in DS.chart_columns if c in df.columns]
+entity = DS.entity_column if DS.entity_column in df.columns else None
 
-with chart_col2:
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.bar(df["city"], df["windspeed_kmh"], color="#3b82f6")
-    ax.set_ylabel("Wind speed (km/h)")
-    ax.set_title("Wind speed by city")
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    st.pyplot(fig)
+if chart_cols and entity:
+    cols = st.columns(len(chart_cols))
+    for i, (metric, container) in enumerate(zip(chart_cols, cols)):
+        plot_df = df[[entity, metric]].dropna()
+        if len(plot_df) > 15:
+            plot_df = plot_df.reindex(plot_df[metric].abs().sort_values(ascending=False).index).head(15)
+        with container:
+            fig, ax = plt.subplots(figsize=(6, 4))
+            ax.bar(plot_df[entity].astype(str), plot_df[metric], color=CHART_COLOURS[i % len(CHART_COLOURS)])
+            ax.set_ylabel(metric)
+            ax.set_title(f"{metric} by {entity}")
+            ax.tick_params(axis="x", labelrotation=90, labelsize=7)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            fig.tight_layout()
+            st.pyplot(fig)
+else:
+    st.info("No chartable numeric columns configured for this dataset.")
 
 
 # ----- Recent incidents -----
@@ -179,7 +188,7 @@ else:
                 st.markdown("**Quarantined rows — individual diagnoses**")
                 for d in diagnoses:
                     diag = d.get("diagnosis", {})
-                    city = d.get("city", "unknown")
+                    entity_val = d.get("entity", d.get("city", "unknown"))
                     column = d.get("column", "")
                     value = d.get("value", "")
                     cause = diag.get("likely_cause", "unknown")
@@ -193,7 +202,7 @@ else:
                     }.get(cause, cause)
 
                     st.markdown(
-                        f"**{city}** — `{column}` = `{value}` &nbsp;&nbsp;"
+                        f"**{entity_val}** — `{column}` = `{value}` &nbsp;&nbsp;"
                         f"{cause_label} ({confidence} confidence)"
                     )
                     st.markdown(f"> {explanation}")
@@ -207,6 +216,15 @@ st.caption(
     "Ask any question about historical pipeline runs, quality issues, or data anomalies. "
     "Answers are grounded in actual quality reports and incident records."
 )
+
+# The knowledge base is shared across every dataset. By default, scope the chat
+# to the active dataset so answers stay on-topic; opt out to search all history.
+search_all = st.checkbox(
+    f"Search across all datasets (default: only {DS.label})",
+    value=False,
+    help="When off, retrieval is filtered to the active dataset's reports and incidents.",
+)
+scope_dataset = None if search_all else DS.name
 
 # Top row: index controls and document count
 col_index, col_count, col_clear = st.columns([2, 1, 1])
@@ -257,12 +275,13 @@ def render_sources(sources):
             type_label = s["type"].replace("_", " ").title()
             section = s.get("section", "")
             section_label = f" · {section} finding" if section and section != "summary" else ""
-            st.markdown(f"**{type_label}**{section_label} · `{s['filename']}` · match {s['score']:.0%}")
+            dataset_label = f" · {s['dataset']}" if s.get("dataset") and s["dataset"] != "unknown" else ""
+            st.markdown(f"**{type_label}**{section_label}{dataset_label} · `{s['filename']}` · match {s['score']:.0%}")
             st.caption(s["text"])
 
 # Follow-up suggestion pools
 INITIAL_SUGGESTIONS = [
-    "Have there been any temperature anomalies?",
+    "Have there been any anomalies in the data?",
     "What columns have had quality issues?",
     "Has the pipeline ever blocked promotion to gold?",
 ]
@@ -270,7 +289,7 @@ INITIAL_SUGGESTIONS = [
 FOLLOWUP_SUGGESTIONS = [
     "Can you give me more detail on the most severe issue?",
     "When did the most recent incident occur?",
-    "Which cities have been affected most often?",
+    f"Which {DS.entity_column} values have been affected most often?",
     "What corrective action would you recommend?",
     "How confident is the diagnosis on those rows?",
 ]
@@ -323,7 +342,7 @@ if user_input:
 
     with st.chat_message("assistant", avatar="🤖"):
         with st.spinner("Searching knowledge base..."):
-            retrieval = retrieve_context(user_input)
+            retrieval = retrieve_context(user_input, dataset=scope_dataset)
 
         if retrieval["status"] == "empty":
             answer = "The knowledge base is empty. Click **Rebuild knowledge base index** above to get started."

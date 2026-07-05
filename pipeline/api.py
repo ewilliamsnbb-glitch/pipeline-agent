@@ -1,9 +1,14 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 import json
+import polars as pl
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, create_model
+
+from pipeline.datasets import ACTIVE_DATASET
+
+DS = ACTIVE_DATASET
 
 GOLD_DIR = Path("data/gold")
 INCIDENTS_DIR = Path("data/incidents")
@@ -22,14 +27,16 @@ app = FastAPI(
 
 # ----- Response models -----
 
-class WeatherRow(BaseModel):
-    city: str
-    temperature_c: float
-    windspeed_kmh: float
-    weathercode: int
-    is_day: int
-    fetch_time: str
-    promoted_at: str
+# The row model is built dynamically from the active dataset's schema, so the
+# API validates whatever dataset the pipeline is serving. Fields are Optional
+# because a promoted row may still carry a null in a rarely-populated column.
+_TYPE_MAP = {pl.Float64: float, pl.Int64: int, pl.Utf8: str}
+_row_fields = {
+    col: (_TYPE_MAP.get(dtype, str) | None, None)
+    for col, dtype in DS.schema.items()
+}
+_row_fields["promoted_at"] = (str, ...)
+DatasetRow = create_model("DatasetRow", **_row_fields)
 
 
 class FreshnessInfo(BaseModel):
@@ -45,7 +52,7 @@ class DataResponse(BaseModel):
     freshness:   FreshnessInfo
     source_file: str
     row_count:   int
-    rows:        list[WeatherRow]
+    rows:        list[DatasetRow]
 
 
 class HealthResponse(BaseModel):
@@ -112,7 +119,7 @@ def get_data():
     Returns the latest gold-layer dataset with explicit freshness metadata.
     Always serves what it has — but honestly labels whether it's current.
     """
-    latest = _latest_file(GOLD_DIR, "weather_*.parquet")
+    latest = _latest_file(GOLD_DIR, f"{DS.name}_*.parquet")
     if latest is None:
         raise HTTPException(
             status_code = 404,
@@ -135,7 +142,7 @@ def get_health():
     """
     Returns the pipeline's current operational state including freshness.
     """
-    latest_gold     = _latest_file(GOLD_DIR, "weather_*.parquet")
+    latest_gold     = _latest_file(GOLD_DIR, f"{DS.name}_*.parquet")
     latest_report   = _latest_file(REPORTS_DIR, "quality_report_*.json")
     incidents       = _recent_incidents()
 

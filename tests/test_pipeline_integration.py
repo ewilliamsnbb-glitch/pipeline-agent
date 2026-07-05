@@ -10,11 +10,15 @@ from pipeline.assets import (
     GOLD_DIR,
     INCIDENTS_DIR,
     SILVER_DIR,
-    gold_weather,
+    gold_dataset,
     quality_gate,
-    raw_weather,
-    silver_weather,
+    raw_dataset,
+    silver_dataset,
 )
+from pipeline.datasets import ACTIVE_DATASET
+
+# These fixtures use the weather schema, so they assume the default dataset.
+DATASET_NAME = ACTIVE_DATASET.name
 
 CLEAN_ROWS = [
     {"city": "Madrid", "temperature_c": 18.0, "windspeed_kmh": 12.0, "weathercode": 1, "is_day": 1, "fetch_time": "2026-01-01T12:00"},
@@ -39,7 +43,7 @@ def _write_silver_file(rows: list[dict]) -> Path:
 
     SILVER_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    path = SILVER_DIR / f"weather_{timestamp}.parquet"
+    path = SILVER_DIR / f"{DATASET_NAME}_{timestamp}.parquet"
     df.write_parquet(path)
     time.sleep(0.01)  # keep successive fixture filenames strictly ordered
     return path
@@ -62,46 +66,46 @@ def _snapshot(directory: Path, pattern: str) -> set[str]:
 
 def _materialize_gate_and_gold(raise_on_error: bool):
     return materialize(
-        assets=[raw_weather, silver_weather, quality_gate, gold_weather],
-        selection=[quality_gate, gold_weather],
+        assets=[raw_dataset, silver_dataset, quality_gate, gold_dataset],
+        selection=[quality_gate, gold_dataset],
         raise_on_error=raise_on_error,
     )
 
 
 def test_happy_path_promotes_to_gold():
     _make_clean_silver_file()
-    gold_before = _snapshot(GOLD_DIR, "weather_*.parquet")
+    gold_before = _snapshot(GOLD_DIR, f"{DATASET_NAME}_*.parquet")
 
     result = _materialize_gate_and_gold(raise_on_error=True)
 
     assert result.success
-    gold_after = _snapshot(GOLD_DIR, "weather_*.parquet")
+    gold_after = _snapshot(GOLD_DIR, f"{DATASET_NAME}_*.parquet")
     assert gold_after - gold_before, "Expected a new gold file"
 
 
 def test_quarantine_path_isolates_bad_rows():
     _poison_silver_file(n_bad_rows=2)
     dl_before = _snapshot(DEAD_LETTER_DIR, "quarantine_*.parquet")
-    gold_before = _snapshot(GOLD_DIR, "weather_*.parquet")
+    gold_before = _snapshot(GOLD_DIR, f"{DATASET_NAME}_*.parquet")
 
     result = _materialize_gate_and_gold(raise_on_error=True)
 
     assert result.success
     dl_after = _snapshot(DEAD_LETTER_DIR, "quarantine_*.parquet")
-    gold_after = _snapshot(GOLD_DIR, "weather_*.parquet")
+    gold_after = _snapshot(GOLD_DIR, f"{DATASET_NAME}_*.parquet")
     assert dl_after - dl_before, "Expected a new dead-letter file"
     assert gold_after - gold_before, "3 clean rows should still clear min_row_count and promote to gold"
 
 
 def test_failure_path_blocks_gold_and_writes_incident():
     _poison_silver_file(n_bad_rows=3)
-    gold_before = _snapshot(GOLD_DIR, "weather_*.parquet")
+    gold_before = _snapshot(GOLD_DIR, f"{DATASET_NAME}_*.parquet")
     incidents_before = _snapshot(INCIDENTS_DIR, "incident_*.json")
 
     result = _materialize_gate_and_gold(raise_on_error=False)
 
     assert not result.success
-    gold_after = _snapshot(GOLD_DIR, "weather_*.parquet")
+    gold_after = _snapshot(GOLD_DIR, f"{DATASET_NAME}_*.parquet")
     incidents_after = _snapshot(INCIDENTS_DIR, "incident_*.json")
     assert not (gold_after - gold_before), "Gold should not be promoted when the quality gate fails"
     assert incidents_after - incidents_before, "Expected a new incident report"
