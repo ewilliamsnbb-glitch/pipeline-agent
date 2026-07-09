@@ -25,6 +25,8 @@ This project is a pattern for pipelines that fail loudly inside and degrade grac
 - **Diagnoses** failures with an LLM (Llama 3.3 70B via Groq), generating severity-ranked dataset-level insights and per-row anomaly diagnoses with confidence ratings
 - **Promotes** only trusted data to the gold layer
 - **Serves** the gold data over HTTP with explicit freshness metadata, never silently serving stale data
+- **Surfaces** everything through a Streamlit dashboard — live gold data, freshness state, and expandable plain-English incident reports
+- **Answers questions** about its own operational history through a dataset-scoped RAG chat that retrieves from past quality and incident reports, cites the exact reports it drew from, shows a grounding-strength score, and refuses off-topic questions
 
 ---
 
@@ -99,6 +101,34 @@ The pipeline does not silently fail. It does not silently lose data. It does not
 
 ---
 
+## Ask the pipeline — RAG over its own history
+
+Every run leaves a paper trail: a quality report on success, an incident report on failure. Over time that becomes an operational memory the pipeline can be *questioned*, not just read.
+
+The **RAG knowledge base** ([`pipeline/rag.py`](pipeline/rag.py)) indexes every quality and incident report and exposes a chat interface in the dashboard — "What temperature anomalies has the pipeline found?", "Why was promotion to gold ever blocked?", "Which cities had bad readings?"
+
+The retrieval is deliberately engineered, not bolted on:
+
+- **Per-finding chunking** — each report is split into small, self-contained chunks (one per outlier, per missing-value finding, per row-level diagnosis) rather than embedded as one blurry document, so a query matches a tight, focused passage
+- **Asymmetric embeddings** — `BAAI/bge-small-en-v1.5` with a query-side instruction prefix, the retrieval-tuned setup BGE is designed for
+- **Cosine similarity as a grounding badge** — the top match's similarity (0–1) drives a strong / loose / no-match badge and an off-topic refusal, so the model declines to answer when nothing relevant was retrieved instead of hallucinating
+- **Dataset-scoped retrieval** — every chunk is tagged with its dataset, so the chat can answer about `weather` in isolation, `earthquakes` in isolation, or the whole pipeline's history at once
+
+### Retrieval is measured, not vibes
+
+RAG quality is evaluated with a dedicated harness ([`eval/rag_eval.py`](eval/rag_eval.py)) that scores the retrieval half alone — no LLM call, no API key — against a hand-labelled gold set:
+
+- **hit-rate@k** and **MRR** over 15 labelled questions (k = 1, 3, 6)
+- **Off-topic controls** ("What is the capital of France?") that must stay below the grounding cut, guarding the refusal behaviour
+
+```bash
+uv run python eval/rag_eval.py
+```
+
+Any change to the embedding model, chunking, or a future re-ranker is run before and after and compared on the numbers — retrieval improvements are demonstrated, not asserted.
+
+---
+
 ## Tech stack
 
 - **Orchestration**: Dagster (with scheduling, lineage tracking, and asset-based modelling)
@@ -107,8 +137,10 @@ The pipeline does not silently fail. It does not silently lose data. It does not
 - **Intelligence**: Llama 3.3 70B via Groq (reused from the EDA agent project)
 - **Serving**: FastAPI with auto-generated OpenAPI documentation
 - **Dashboard**: Streamlit with a dataset-scoped RAG chat (ChromaDB + BGE embeddings)
+- **Retrieval**: ChromaDB vector store, `BAAI/bge-small-en-v1.5` embeddings, cosine-similarity grounding
 - **Data**: Polars (pipeline core), pandas (serving layer)
 - **Testing**: pytest with end-to-end integration tests covering happy path, quarantine path, and failure path
+- **Evaluation**: retrieval eval harness scoring hit-rate@k and MRR against a labelled gold set
 - **Environment**: Python 3.12, uv for dependency management
 
 ---
@@ -139,15 +171,21 @@ pipeline-agent/
 
 │   └── models.py          # Pydantic contracts (reused)
 
+├── eval/
+
+│   └── rag_eval.py        # RAG retrieval eval: hit-rate@k, MRR, off-topic controls
+
 ├── tests/
 
 │   └── test_pipeline_integration.py
 
 ├── docs/
 
-│   └── architecture.png
+│   ├── architecture.png
 
-└── data/                  # bronze/silver/gold/dead_letter/incidents/reports (gitignored)
+│   └── make_architecture.py   # regenerates the diagram above
+
+└── data/                  # bronze/silver/gold/dead_letter/incidents/reports/chroma (gitignored)
 
 ---
 
@@ -182,10 +220,14 @@ Then visit `http://localhost:3000` for the Dagster orchestration UI, `http://loc
 ## Testing
 
 ```bash
+# Pipeline integration tests
 uv run pytest tests/ -v
+
+# RAG retrieval eval (hit-rate@k, MRR, off-topic controls)
+uv run python eval/rag_eval.py
 ```
 
-Three integration tests verify the full pipeline against happy, quarantine, and failure scenarios.
+Three integration tests verify the full pipeline against happy, quarantine, and failure scenarios. The retrieval eval scores the RAG layer against a hand-labelled gold set, so changes to embeddings or chunking are measured rather than assumed.
 
 ---
 
@@ -197,6 +239,7 @@ For a strategy or technical consulting context, this project is a portfolio piec
 - **Production-realistic failure handling** — quarantine, diagnosis, alerting, graceful degradation
 - **Reusable architecture** — the EDA agent's analysis layer lifted into a pipeline context without modification
 - **Operational discipline** — typed contracts at every boundary, audit trails for every layer, integration tests for every path
+- **Applied RAG done properly** — per-finding chunking, asymmetric retrieval embeddings, similarity-based grounding and refusal, and a retrieval eval harness that measures quality instead of assuming it
 - **Business-aware design** — threshold policies, freshness windows, and validation rules treated as configurable client decisions, not hardcoded technical defaults
 
 The pattern is portable. The data source could be any client API. The validation rules encode any business domain. The freshness window matches any required cadence. The serving layer plugs into any downstream system.
