@@ -249,3 +249,11 @@ The pattern is portable. The data source could be any client API. The validation
 ## Companion project
 
 This pipeline is the second half of a two-project portfolio. The first is the [EDA agent](https://github.com/ewilliamsnbb-glitch/EDA) — an interactive tool that uses the same analysis primitives to surface data quality issues to a human analyst. Together they demonstrate the same intelligence layer operating in two contexts: human-driven analysis and automated pipeline enforcement.
+
+---
+
+## License
+
+Copyright © 2026 Eric Williams. All Rights Reserved.
+
+This repository is public for portfolio and demonstration purposes only. The code is not open source — it may be viewed, but not copied, reused, or redistributed without written permission. Third-party components remain under their own licenses. See [LICENSE](LICENSE) for full terms.
