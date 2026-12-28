@@ -146,12 +146,14 @@ else:
         if not incident_path.exists():
             continue
 
-        # Pull a friendly timestamp out of the filename: incident_YYYYMMDD_HHMMSS.json
+        # The optional sequence distinguishes incidents within the same second.
         try:
-            ts_part = incident_filename.replace("incident_", "").replace(".json", "")
-            dt = datetime.strptime(ts_part, "%Y%m%d_%H%M%S")
+            day, time, *sequence = incident_path.stem.removeprefix("incident_").split("_")
+            dt = datetime.strptime(f"{day}_{time}", "%Y%m%d_%H%M%S")
             friendly_ts = dt.strftime("%d %b %Y at %H:%M:%S")
-        except Exception:
+            if sequence:
+                friendly_ts += f" (#{int(sequence[0]) + 1})"
+        except ValueError:
             friendly_ts = incident_filename
 
         with st.expander(f"🚨 Incident on {friendly_ts}"):

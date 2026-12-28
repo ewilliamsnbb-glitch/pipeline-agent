@@ -62,6 +62,11 @@ A failed batch leaves the previous Gold file untouched. If you have data
 from a version that reread Silver during promotion, run a new successful
 batch before relying on the API. Existing Parquet files are preserved.
 
+Each output is staged on the same filesystem and published with a hard
+link. Use a local filesystem that supports hard links. Batches that finish
+in the same second receive ordered suffixes such as `_000001` so earlier
+files remain available.
+
 ## Search report history
 
 The dashboard uses ChromaDB and `BAAI/bge-small-en-v1.5` to retrieve passages

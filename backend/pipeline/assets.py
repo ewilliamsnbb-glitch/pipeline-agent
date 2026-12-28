@@ -1,7 +1,9 @@
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import count
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import polars as pl
 from dagster import AssetExecutionContext, asset
@@ -25,6 +27,30 @@ INCIDENTS_DIR = Path("data/incidents")
 REPORTS_DIR = Path("data/reports")
 
 
+def _write_artifact(directory: Path, prefix: str, data: pl.DataFrame | str) -> Path:
+    """Publish a complete file without replacing another batch from the same second."""
+    directory.mkdir(parents=True, exist_ok=True)
+    extension = ".parquet" if isinstance(data, pl.DataFrame) else ".json"
+    with TemporaryDirectory(dir=directory) as staging:
+        pending = Path(staging) / f"output{extension}"
+        if isinstance(data, pl.DataFrame):
+            data.write_parquet(pending)
+        else:
+            pending.write_text(data, encoding="utf-8")
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for sequence in count():
+            suffix = f"_{sequence:06d}" if sequence else ""
+            target = directory / f"{prefix}_{stamp}{suffix}{extension}"
+            try:
+                # A hard link makes the finished file visible in a single operation.
+                # If another writer got this name first, never overwrite its output.
+                target.hardlink_to(pending)
+            except FileExistsError:
+                continue
+            return target
+
+
 @asset
 def raw_dataset(context: AssetExecutionContext) -> pl.DataFrame:
     """
@@ -36,10 +62,7 @@ def raw_dataset(context: AssetExecutionContext) -> pl.DataFrame:
     records = DS.fetch()
     df = pl.DataFrame(records)
 
-    BRONZE_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = BRONZE_DIR / f"{DS.name}_{timestamp}.parquet"
-    df.write_parquet(output_path)
+    output_path = _write_artifact(BRONZE_DIR, DS.name, df)
 
     context.log.info(f"Bronze file written: {output_path}")
     context.log.info(f"Shape: {df.height} rows × {df.width} columns")
@@ -129,10 +152,7 @@ def silver_dataset(context: AssetExecutionContext) -> pl.DataFrame:
     df = df.with_columns(pl.lit(source_filename).alias("source_file"))
 
     # Write to silver layer
-    SILVER_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = SILVER_DIR / f"{DS.name}_{timestamp}.parquet"
-    df.write_parquet(output_path)
+    output_path = _write_artifact(SILVER_DIR, DS.name, df)
 
     context.log.info(f"Silver file written: {output_path}")
     context.log.info(f"Final shape: {df.height} rows × {df.width} columns")
@@ -208,7 +228,6 @@ def _write_incident_report(
     then writes a structured incident report including
     per-row diagnoses for quarantined data.
     """
-    INCIDENTS_DIR.mkdir(parents=True, exist_ok=True)
     context.log.warning("Generating LLM triage report")
 
     try:
@@ -225,9 +244,7 @@ def _write_incident_report(
         "quarantine_diagnoses":   quarantine_diagnoses,
     }
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    incident_path = INCIDENTS_DIR / f"incident_{timestamp}.json"
-    incident_path.write_text(json.dumps(incident, indent=2))
+    incident_path = _write_artifact(INCIDENTS_DIR, "incident", json.dumps(incident, indent=2))
 
     context.log.warning(f"Incident report written: {incident_path}")
 
@@ -355,10 +372,7 @@ def quality_gate(context: AssetExecutionContext) -> ApprovedBatch:
             df_for_validation, full_analysis, quarantine_df, context
         )
 
-        DEAD_LETTER_DIR.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        dl_path = DEAD_LETTER_DIR / f"quarantine_{timestamp}.parquet"
-        quarantine_df.write_parquet(dl_path)
+        dl_path = _write_artifact(DEAD_LETTER_DIR, "quarantine", quarantine_df)
         context.log.warning(
             f"Quarantined {quarantine_df.height} row(s) → {dl_path}"
         )
@@ -374,10 +388,7 @@ def quality_gate(context: AssetExecutionContext) -> ApprovedBatch:
     analysis = run_analysis(clean_for_analysis, dataset_name=DS.name) if clean_df.height > 0 else full_analysis
 
     # Write quality report
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = REPORTS_DIR / f"quality_report_{timestamp}.json"
-    report_path.write_text(analysis.model_dump_json(indent=2))
+    report_path = _write_artifact(REPORTS_DIR, "quality_report", analysis.model_dump_json(indent=2))
     context.log.info(f"Quality report written: {report_path}")
 
     # Dataset-level threshold check on clean rows
@@ -403,10 +414,7 @@ def gold_dataset(context: AssetExecutionContext, quality_gate: ApprovedBatch) ->
     df = quality_gate.rows.with_columns(pl.lit(datetime.now().isoformat()).alias("promoted_at"))
 
     # Write to gold layer
-    GOLD_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = GOLD_DIR / f"{DS.name}_{timestamp}.parquet"
-    df.write_parquet(output_path)
+    output_path = _write_artifact(GOLD_DIR, DS.name, df)
 
     context.log.info(f"Gold file written: {output_path}")
     context.log.info(f"Promoted {df.height} rows to gold layer")

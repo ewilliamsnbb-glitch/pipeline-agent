@@ -11,9 +11,11 @@ from dagster import FilesystemIOManager, materialize
 from backend.api import app
 from backend.pipeline import assets
 from backend.pipeline.assets import (
+    BRONZE_DIR,
     DEAD_LETTER_DIR,
     GOLD_DIR,
     INCIDENTS_DIR,
+    REPORTS_DIR,
     SILVER_DIR,
     gold_dataset,
     quality_gate,
@@ -194,3 +196,43 @@ def test_failure_path_blocks_gold_and_writes_incident():
     incidents_after = _snapshot(INCIDENTS_DIR, "incident_*.json")
     assert not (gold_after - gold_before), "Gold should not be promoted when the quality gate fails"
     assert incidents_after - incidents_before, "Expected a new incident report"
+
+
+@pytest.mark.parametrize("bad_count", [2, 3])
+def test_same_second_preserves_both_batches(monkeypatch, bad_count):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 6, 24, 19, 53, 46, tzinfo=tz)
+
+    monkeypatch.setattr(assets, "datetime", FixedClock)
+    accepted = bad_count == 2
+    for label in ("First", "Second"):
+        rows = [dict(row, city=f"{label} {row['city']}") for row in CLEAN_ROWS[:-bad_count]]
+        rows.extend(dict(BAD_ROW, city=f"{label} bad {i}") for i in range(bad_count))
+        monkeypatch.setattr(assets, "DS", replace(WEATHER, fetch=lambda: rows))
+        result = materialize(
+            [raw_dataset, silver_dataset, quality_gate, gold_dataset],
+            raise_on_error=accepted,
+        )
+        assert result.success == accepted
+
+    outputs = {
+        BRONZE_DIR: "weather_*.parquet",
+        SILVER_DIR: "weather_*.parquet",
+        DEAD_LETTER_DIR: "quarantine_*.parquet",
+        REPORTS_DIR: "quality_report_*.json",
+    }
+    if accepted:
+        outputs[GOLD_DIR] = "weather_*.parquet"
+    else:
+        outputs[INCIDENTS_DIR] = "incident_*.json"
+    for folder, pattern in outputs.items():
+        paths = sorted(folder.glob(pattern))
+        assert len(paths) == 2, f"{folder} lost a batch"
+        if paths[0].suffix == ".parquet":
+            assert [pl.read_parquet(p)["city"][0].split()[0] for p in paths] == ["First", "Second"]
+
+    if accepted and ACTIVE_DATASET == WEATHER:
+        latest = sorted(GOLD_DIR.glob("weather_*.parquet"))[-1]
+        _assert_served_rows(latest.name, "city", ["Second Madrid", "Second London", "Second Paris"])
