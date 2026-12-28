@@ -22,7 +22,7 @@ dependencies = [
     "uvicorn>=0.49.0",
 ]
 [tool.dagster]
-module_name = "pipeline.definitions"
+module_name = "backend.pipeline.definitions"
 
 [dependency-groups]
 dev = [

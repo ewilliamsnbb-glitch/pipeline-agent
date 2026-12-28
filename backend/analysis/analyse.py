@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import polars as pl
 
-from pipeline.eda import (
+from backend.analysis.eda import (
     categorical_summary,
     correlation_report,
     detect_outliers,
@@ -10,7 +10,7 @@ from pipeline.eda import (
     numeric_summary,
     profile_schema,
 )
-from pipeline.models import DatasetAnalysis
+from backend.analysis.models import DatasetAnalysis
 
 
 def run_analysis(df: pl.DataFrame, dataset_name: str = "dataset") -> DatasetAnalysis:

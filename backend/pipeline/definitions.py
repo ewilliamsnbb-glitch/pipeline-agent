@@ -1,5 +1,5 @@
 from dagster import Definitions, define_asset_job, ScheduleDefinition
-from pipeline.assets import raw_dataset, silver_dataset, quality_gate, gold_dataset
+from backend.pipeline.assets import raw_dataset, silver_dataset, quality_gate, gold_dataset
 
 pipeline_job = define_asset_job(
     name="full_pipeline_job",

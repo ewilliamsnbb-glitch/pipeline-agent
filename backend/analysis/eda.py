@@ -5,7 +5,7 @@ import math
 
 from itertools import combinations
 
-from pipeline.models import (
+from backend.analysis.models import (
     CategoricalColumnSummary,
     CategoricalSummary,
     ColumnCorrelation,

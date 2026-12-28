@@ -4,7 +4,7 @@ import os
 
 from dotenv import load_dotenv
 from groq import Groq
-from pipeline.models import DatasetAnalysis, Diagnosis, DiagnosisEvidence, Insight
+from backend.analysis.models import DatasetAnalysis, Diagnosis, DiagnosisEvidence, Insight
 
 
 

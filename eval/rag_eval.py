@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from pipeline.rag import retrieve_context, SIMILARITY_LOOSE  # noqa: E402
+from backend.rag import retrieve_context, SIMILARITY_LOOSE  # noqa: E402
 
 # Files that carry the discriminating findings in the current data set.
 INCIDENT_A = "incident_20260624_222630.json"   # city entropy, is_day const, fetch_time, row-count fail

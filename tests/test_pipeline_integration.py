@@ -5,7 +5,7 @@ from pathlib import Path
 import polars as pl
 from dagster import materialize
 
-from pipeline.assets import (
+from backend.pipeline.assets import (
     DEAD_LETTER_DIR,
     GOLD_DIR,
     INCIDENTS_DIR,
@@ -15,7 +15,7 @@ from pipeline.assets import (
     raw_dataset,
     silver_dataset,
 )
-from pipeline.datasets import ACTIVE_DATASET
+from backend.pipeline.datasets import ACTIVE_DATASET
 
 # These fixtures use the weather schema, so they assume the default dataset.
 DATASET_NAME = ACTIVE_DATASET.name

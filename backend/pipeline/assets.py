@@ -6,14 +6,14 @@ from dagster import asset, AssetExecutionContext
 import json
 from dotenv import load_dotenv
 
-from pipeline.datasets import ACTIVE_DATASET
-from pipeline.analyse import run_analysis
-from pipeline.agent import run_agent, diagnose_anomaly
+from backend.pipeline.datasets import ACTIVE_DATASET
+from backend.analysis.analyse import run_analysis
+from backend.agent import run_agent, diagnose_anomaly
 
 load_dotenv()
 
 # The active dataset drives everything dataset-specific. Swap it with the
-# PIPELINE_DATASET env var (see pipeline/datasets.py).
+# PIPELINE_DATASET env var (see backend/pipeline/datasets.py).
 DS = ACTIVE_DATASET
 
 BRONZE_DIR = Path("data/bronze")

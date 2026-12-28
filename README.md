@@ -27,11 +27,11 @@ Run each command in its own terminal from the same directory.
 | Step | Command | What to check |
 | --- | --- | --- |
 | 1. Ingest a batch | `uv run dagster dev` | Open [Dagster](http://localhost:3000) and launch `full_pipeline_job`. |
-| 2. Serve the result | `uv run uvicorn pipeline.api:app --reload` | Inspect [health](http://localhost:8000/health), [data](http://localhost:8000/data) or the [API docs](http://localhost:8000/docs). |
-| 3. Inspect reports | `uv run streamlit run pipeline/dashboard.py` | Open the [dashboard](http://localhost:8501) and select **Rebuild knowledge base index** after reports exist. |
+| 2. Serve the result | `uv run uvicorn backend.api:app --reload` | Inspect [health](http://localhost:8000/health), [data](http://localhost:8000/data) or the [API docs](http://localhost:8000/docs). |
+| 3. Inspect reports | `uv run python -m streamlit run frontend/dashboard.py` | Open the [dashboard](http://localhost:8501) and select **Rebuild knowledge base index** after reports exist. |
 
 Before the first successful promotion, `/health` returns `no_data` and
-`/data` returns HTTP 404. The [hourly schedule](pipeline/definitions.py)
+`/data` returns HTTP 404. The [hourly schedule](backend/pipeline/definitions.py)
 can be enabled in Dagster.
 
 ## Datasets
@@ -44,7 +44,7 @@ can be enabled in Dagster.
 Set the same environment variable in **each terminal** before launching the
 three processes. In PowerShell use `$env:PIPELINE_DATASET = "earthquakes"`.
 In Bash use `export PIPELINE_DATASET=earthquakes`. The dataset configuration
-lives in [pipeline/datasets.py](pipeline/datasets.py).
+lives in [backend/pipeline/datasets.py](backend/pipeline/datasets.py).
 
 ## Quality checks
 
@@ -72,16 +72,19 @@ checkout starts without reports or an index.
 
 ## Code map
 
-| Path | Purpose |
+The dashboard uses FastAPI for live data and the Python retrieval module for
+report history. Dagster runs the pipeline independently. All three processes
+use the same Python environment and local data directory.
+
+| Directory | Contents |
 | --- | --- |
-| [pipeline/assets.py](pipeline/assets.py) | Ingestion, transformations, quarantine and promotion |
-| [pipeline/definitions.py](pipeline/definitions.py) | Dagster assets, job and schedule |
-| [pipeline/analyse.py](pipeline/analyse.py) and [pipeline/eda.py](pipeline/eda.py) | Statistical checks shared conceptually with EDA Agent |
-| [pipeline/models.py](pipeline/models.py) and [pipeline/agent.py](pipeline/agent.py) | Pydantic contracts and Groq diagnoses |
-| [pipeline/api.py](pipeline/api.py) | FastAPI endpoints and freshness calculations |
-| [pipeline/dashboard.py](pipeline/dashboard.py) and [pipeline/rag.py](pipeline/rag.py) | Streamlit UI and report retrieval |
+| [frontend/](frontend/) | [Streamlit dashboard](frontend/dashboard.py) for data, incidents and chat |
+| [backend/](backend/) | [FastAPI endpoints](backend/api.py), [Groq diagnoses](backend/agent.py) and [report retrieval](backend/rag.py) |
+| [backend/pipeline/](backend/pipeline/) | [Dagster assets](backend/pipeline/assets.py), [jobs and schedules](backend/pipeline/definitions.py) and [dataset policies](backend/pipeline/datasets.py) |
+| [backend/analysis/](backend/analysis/) | [Report assembly](backend/analysis/analyse.py), [statistical checks](backend/analysis/eda.py) and [Pydantic models](backend/analysis/models.py) |
 | [tests/](tests/) and [eval/](eval/) | Integration scenarios and retrieval evaluation |
 | [docs/](docs/) | Architecture diagram and its generator |
+| [data/](data/README.md) | Local batches, reports and index, excluded from Git |
 
 ## Tests
 

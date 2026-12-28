@@ -1,6 +1,6 @@
 """
 Streamlit dashboard for the self-healing pipeline.
-Reads from the FastAPI serving layer — never the file system directly.
+Reads data from FastAPI and searches local reports through the retrieval module.
 This is what a non-technical stakeholder would see.
 """
 
@@ -13,14 +13,14 @@ import requests
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
-from pipeline.rag import (
+from backend.rag import (
     index_documents,
     retrieve_context,
     stream_answer,
     SIMILARITY_STRONG,
     SIMILARITY_LOOSE,
 )
-from pipeline.datasets import ACTIVE_DATASET
+from backend.pipeline.datasets import ACTIVE_DATASET
 
 DS = ACTIVE_DATASET
 API_BASE = "http://127.0.0.1:8000"
@@ -52,7 +52,7 @@ try:
 except requests.exceptions.RequestException as e:
     st.error(
         f"Could not reach the API at {API_BASE}. "
-        "Make sure the FastAPI server is running (`uv run uvicorn pipeline.api:app --reload`)."
+        "Make sure the FastAPI server is running (`uv run uvicorn backend.api:app --reload`)."
     )
     st.exception(e)
     st.stop()
@@ -237,7 +237,7 @@ with col_index:
 
 with col_count:
     try:
-        from pipeline.rag import _get_chroma_collection
+        from backend.rag import _get_chroma_collection
         count = _get_chroma_collection().count()
         st.metric("Documents indexed", count)
     except Exception:

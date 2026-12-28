@@ -6,7 +6,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, create_model
 
-from pipeline.datasets import ACTIVE_DATASET
+from backend.pipeline.datasets import ACTIVE_DATASET
 
 DS = ACTIVE_DATASET
 

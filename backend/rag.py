@@ -10,7 +10,7 @@ from chromadb.utils import embedding_functions
 from groq import Groq
 from dotenv import dotenv_values
 
-from pipeline.datasets import DATASETS
+from backend.pipeline.datasets import DATASETS
 
 REPORTS_DIR = Path("data/reports")
 INCIDENTS_DIR = Path("data/incidents")
