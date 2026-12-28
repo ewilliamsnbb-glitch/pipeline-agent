@@ -1,9 +1,10 @@
-import polars as pl
+import json
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from dagster import asset, AssetExecutionContext
 
-import json
+import polars as pl
+from dagster import AssetExecutionContext, asset
 from dotenv import load_dotenv
 
 from backend.pipeline.datasets import ACTIVE_DATASET
@@ -304,8 +305,17 @@ def _check_quality(analysis, row_count: int, context: AssetExecutionContext) -> 
     return failures
 
 
+@dataclass(frozen=True)
+class ApprovedBatch:
+    """Only the rows that passed this run's row and dataset checks."""
+
+    run_id: str
+    dataset: str
+    rows: pl.DataFrame
+
+
 @asset(deps=[silver_dataset])
-def quality_gate(context: AssetExecutionContext) -> None:
+def quality_gate(context: AssetExecutionContext) -> ApprovedBatch:
     """
     Validates silver data at row level and dataset level.
     - Bad rows are quarantined to the dead-letter queue.
@@ -381,28 +391,16 @@ def quality_gate(context: AssetExecutionContext) -> None:
             f"Quality gate failed with {len(failures)} issue(s):\n{failure_summary}"
         )
 
+    return ApprovedBatch(context.run.run_id, DS.name, clean_for_analysis)
 
-@asset(deps=["quality_gate"])
-def gold_dataset(context: AssetExecutionContext) -> pl.DataFrame:
-    """
-    Promotes clean silver data to the gold layer.
-    Only runs if the quality gate passed.
-    Writes the trusted dataset to data/gold/.
-    """
-    context.log.info("Promoting clean data to gold layer")
 
-    # Load the latest clean silver file
-    files = sorted(SILVER_DIR.glob(f"{DS.name}_*.parquet"))
-    if not files:
-        raise FileNotFoundError(f"No silver files found for '{DS.name}' gold promotion.")
-    latest = files[-1]
-    df = pl.read_parquet(latest).drop("source_file", strict=False)
+@asset
+def gold_dataset(context: AssetExecutionContext, quality_gate: ApprovedBatch) -> pl.DataFrame:
+    """Promote this run's approved rows without reopening the Silver directory."""
+    if quality_gate.run_id != context.run.run_id or quality_gate.dataset != DS.name:
+        raise ValueError("Gold requires a quality gate approval for this run and dataset.")
 
-    # Remove any quarantine column if present
-    df = df.drop("_quarantine_reason", strict=False)
-
-    # Add promotion timestamp
-    df = df.with_columns(pl.lit(datetime.now().isoformat()).alias("promoted_at"))
+    df = quality_gate.rows.with_columns(pl.lit(datetime.now().isoformat()).alias("promoted_at"))
 
     # Write to gold layer
     GOLD_DIR.mkdir(parents=True, exist_ok=True)

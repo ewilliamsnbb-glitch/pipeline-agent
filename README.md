@@ -53,12 +53,14 @@ lives in [backend/pipeline/datasets.py](backend/pipeline/datasets.py).
 2. **Quality gate** writes rejected rows to the dead-letter queue and checks
    the remaining rows against the dataset policy. Failed checks block the
    promotion and generate an incident report.
-3. **Gold** holds the latest promoted results. The API computes freshness
-   from the promotion time using a two-hour window.
+3. **Gold** receives the approved rows directly from the quality gate. Run
+   both steps together so the approval belongs to the same Dagster run and
+   dataset. The API computes freshness from the promotion time using a
+   two-hour window.
 
-> **Known limitation** — Gold rereads the Silver file. When a batch passes
-> with some rows in quarantine, those rows can still appear in the served
-> data. Check the quarantine output before relying on the batch.
+A failed batch leaves the previous Gold file untouched. If you have data
+from a version that reread Silver during promotion, run a new successful
+batch before relying on the API. Existing Parquet files are preserved.
 
 ## Search report history
 
@@ -88,9 +90,9 @@ use the same Python environment and local data directory.
 
 ## Tests
 
-Use a disposable checkout with the default weather dataset and no Groq key.
-The tests write files under `data/`. Two scenarios sharing an output folder
-can produce identical filenames within one second.
+The integration tests use temporary directories and disable Groq requests.
+Run with the default weather dataset and again with `PIPELINE_DATASET` set
+to `earthquakes` to exercise both API schemas.
 
 ```sh
 uv run --locked python -m pytest tests/ -v

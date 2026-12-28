@@ -1,10 +1,15 @@
-import time
+import asyncio
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
+import httpx
 import polars as pl
-from dagster import materialize
+import pytest
+from dagster import FilesystemIOManager, materialize
 
+from backend.api import app
+from backend.pipeline import assets
 from backend.pipeline.assets import (
     DEAD_LETTER_DIR,
     GOLD_DIR,
@@ -15,10 +20,9 @@ from backend.pipeline.assets import (
     raw_dataset,
     silver_dataset,
 )
-from backend.pipeline.datasets import ACTIVE_DATASET
+from backend.pipeline.datasets import ACTIVE_DATASET, EARTHQUAKES, WEATHER
 
-# These fixtures use the weather schema, so they assume the default dataset.
-DATASET_NAME = ACTIVE_DATASET.name
+DATASET_NAME = WEATHER.name
 
 CLEAN_ROWS = [
     {"city": "Madrid", "temperature_c": 18.0, "windspeed_kmh": 12.0, "weathercode": 1, "is_day": 1, "fetch_time": "2026-01-01T12:00"},
@@ -31,8 +35,17 @@ CLEAN_ROWS = [
 BAD_ROW = {"temperature_c": 999.0, "windspeed_kmh": 12.0, "weathercode": 1, "is_day": 1, "fetch_time": "2026-01-01T12:00"}
 
 
+@pytest.fixture(autouse=True)
+def isolated_pipeline(tmp_path, monkeypatch):
+    """Use disposable data and exercise the offline diagnosis fallback."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setattr(assets, "DS", WEATHER)
+
+
 def _write_silver_file(rows: list[dict]) -> Path:
-    """Writes a controlled silver Parquet file directly, bypassing raw_weather/silver_weather."""
+    """Writes a controlled silver Parquet file directly, bypassing raw_dataset/silver_dataset."""
     df = pl.DataFrame(rows).with_columns(
         pl.col("temperature_c").cast(pl.Float64),
         pl.col("windspeed_kmh").cast(pl.Float64),
@@ -45,7 +58,6 @@ def _write_silver_file(rows: list[dict]) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     path = SILVER_DIR / f"{DATASET_NAME}_{timestamp}.parquet"
     df.write_parquet(path)
-    time.sleep(0.01)  # keep successive fixture filenames strictly ordered
     return path
 
 
@@ -84,7 +96,7 @@ def test_happy_path_promotes_to_gold():
 
 
 def test_quarantine_path_isolates_bad_rows():
-    _poison_silver_file(n_bad_rows=2)
+    silver = _poison_silver_file(n_bad_rows=2)
     dl_before = _snapshot(DEAD_LETTER_DIR, "quarantine_*.parquet")
     gold_before = _snapshot(GOLD_DIR, f"{DATASET_NAME}_*.parquet")
 
@@ -95,6 +107,79 @@ def test_quarantine_path_isolates_bad_rows():
     gold_after = _snapshot(GOLD_DIR, f"{DATASET_NAME}_*.parquet")
     assert dl_after - dl_before, "Expected a new dead-letter file"
     assert gold_after - gold_before, "3 clean rows should still clear min_row_count and promote to gold"
+
+    (quarantine_name,) = dl_after - dl_before
+    (gold_name,) = gold_after - gold_before
+    rejected = pl.read_parquet(DEAD_LETTER_DIR / quarantine_name)
+    published = pl.read_parquet(GOLD_DIR / gold_name)
+    expected = ["Madrid", "London", "Paris"]
+    assert pl.read_parquet(silver).height == 5
+    assert rejected["city"].to_list() == ["BadCity0", "BadCity1"]
+    assert all("temperature_c" in reason for reason in rejected["_quarantine_reason"])
+    assert published["city"].to_list() == expected
+    assert set(published.columns) == set(WEATHER.schema) | {"promoted_at"}
+
+    if ACTIVE_DATASET == WEATHER:
+        _assert_served_rows(gold_name, "city", expected)
+
+
+def _assert_served_rows(filename, column, expected):
+    async def get_data():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await client.get("/data")
+
+    response = asyncio.run(get_data())
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["source_file"] == filename
+    assert payload["row_count"] == len(expected)
+    assert [row[column] for row in payload["rows"]] == expected
+
+
+def test_new_silver_batch_does_not_replace_the_approved_rows(monkeypatch):
+    _make_clean_silver_file()
+    check = assets._check_quality
+
+    def check_then_receive_another_batch(*args, **kwargs):
+        failures = check(*args, **kwargs)
+        _write_silver_file([dict(CLEAN_ROWS[0], city="Not evaluated")])
+        return failures
+
+    monkeypatch.setattr(assets, "_check_quality", check_then_receive_another_batch)
+    assert _materialize_gate_and_gold(raise_on_error=True).success
+    (gold,) = GOLD_DIR.glob("weather_*.parquet")
+    assert pl.read_parquet(gold)["city"].to_list() == [r["city"] for r in CLEAN_ROWS]
+
+
+def test_earthquake_job_excludes_invalid_magnitude(monkeypatch):
+    rows = [
+        dict(place=f"Site {i}", magnitude=3.0 + i / 10, depth_km=5.0 + i,
+             gap=60.0, rms=0.1, sig=100 + i, mag_type="ml", quake_time="2026-01-01T12:00")
+        for i in range(10)
+    ]
+    rows.insert(3, dict(rows[0], place="Invalid", magnitude=15.0))
+    monkeypatch.setattr(assets, "DS", replace(EARTHQUAKES, fetch=lambda: rows))
+    result = materialize([raw_dataset, silver_dataset, quality_gate, gold_dataset])
+    assert result.success
+    (gold,) = GOLD_DIR.glob("earthquakes_*.parquet")
+    (quarantine,) = DEAD_LETTER_DIR.glob("quarantine_*.parquet")
+    assert pl.read_parquet(quarantine)["place"].to_list() == ["Invalid"]
+    expected = [f"Site {i}" for i in range(10)]
+    assert pl.read_parquet(gold)["place"].to_list() == expected
+    if ACTIVE_DATASET == EARTHQUAKES:
+        _assert_served_rows(gold.name, "place", expected)
+
+
+def test_gold_cannot_reuse_an_approval_from_another_run(tmp_path):
+    _make_clean_silver_file()
+    job = [raw_dataset, silver_dataset, quality_gate, gold_dataset]
+    # Dagster can persist the last output of each asset across runs.
+    resources = {"io_manager": FilesystemIOManager(base_dir=str(tmp_path / "io"))}
+    assert materialize(job, selection=[quality_gate], resources=resources).success
+    result = materialize(job, selection=[gold_dataset], resources=resources, raise_on_error=False)
+    assert not result.success
+    assert not list(GOLD_DIR.glob("*.parquet"))
 
 
 def test_failure_path_blocks_gold_and_writes_incident():
