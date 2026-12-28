@@ -1,6 +1,6 @@
 # Self-Healing Data Pipeline
 
-A production-grade data pipeline that ingests, validates, diagnoses, and serves its own data quality state — built with Dagster, FastAPI, and an LLM intelligence layer.
+A data pipeline that ingests, validates, diagnoses, and serves its own data quality state — built with Dagster, FastAPI, and an LLM intelligence layer.
 
 When something goes wrong, this pipeline does not just fail. It quarantines bad rows, generates plain-English diagnoses of what went wrong, writes a structured incident report, and continues operating in a degraded but honest state — explicitly signalling to downstream consumers when the data they are receiving is stale.
 
