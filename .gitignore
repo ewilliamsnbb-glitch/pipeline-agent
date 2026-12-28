@@ -1,20 +1,26 @@
-# Python-generated files
+# Python, test and build outputs
 __pycache__/
 *.py[oc]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 build/
 dist/
 wheels/
-*.egg-info
+*.egg-info/
 
-# Virtual environments
-.venv
-
-.tmp_dagster_home_*/
-data/bronze/
-data/silver/
-data/gold/
-data/dead_letter/
-data/incidents/
-data/reports/
+# Machine-specific settings and credentials
 .env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+.vscode/
+.claude/
 PIPELINE_HANDOFF.md
+
+# Dagster runs, data batches, incident reports and the Chroma index
+.tmp_dagster_home_*/
+/data/*
+!/data/README.md
